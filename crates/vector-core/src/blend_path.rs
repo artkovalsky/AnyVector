@@ -508,25 +508,12 @@ pub fn can_be_control(o: &Object) -> bool {
 /// The blend `id` is a part of, and which part.
 pub fn part_of(doc: &Document, id: ObjId) -> Option<(ObjId, BlendPart)> {
     let mut found = None;
-    for p in &doc.pages {
-        for l in &p.layers {
-            for o in &l.objects {
-                o.walk(&mut |x| {
-                    if found.is_none() {
-                        if let ObjKind::Blend(b) = &x.kind {
-                            if let Some(part) = b.part_with(id) {
-                                found = Some((x.id, part));
-                            }
-                        }
-                    }
-                });
-                if found.is_some() {
-                    return found;
-                }
-            }
+    doc.holder(id)?.walk(&mut |x| {
+        if let (None, ObjKind::Blend(b)) = (found, &x.kind) {
+            found = b.part_with(id).map(|part| (x.id, part));
         }
-    }
-    None
+    });
+    found
 }
 
 /// Every blend part in the document: part id → (blend, part).

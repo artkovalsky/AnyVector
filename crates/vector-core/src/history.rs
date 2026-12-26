@@ -1,12 +1,14 @@
-//! Undo/redo by document snapshots. Image pixel data is shared (`Arc`) so snapshots stay cheap.
+//! Undo/redo by document snapshots. Image pixel data and the objects that a step leaves as they are
+//! are shared (see `shared`), so snapshots stay small.
 
 use crate::document::Document;
 use crate::object::ObjId;
+use crate::shared::SharedDoc;
 
 #[derive(Clone)]
 pub struct Snapshot {
     pub label: String,
-    pub doc: Document,
+    pub doc: SharedDoc,
     pub selection: Vec<ObjId>,
     pub page: usize,
     /// A rotation center moved away from the middle of the selection: for these objects, here.
@@ -30,16 +32,26 @@ pub struct History {
     /// Increments on every change; used for "modified" tracking and render invalidation.
     pub revision: u64,
     pub saved_revision: u64,
+    /// The last state of the document that was looked at: the next one shares its objects.
+    last: Option<SharedDoc>,
 }
 
 impl History {
     pub fn new(limit: usize) -> History {
-        History { undo: vec![], redo: vec![], limit: limit.max(1), revision: 0, saved_revision: 0 }
+        History { undo: vec![], redo: vec![], limit: limit.max(1), revision: 0, saved_revision: 0, last: None }
+    }
+
+    /// The state `doc` is in, sharing what it can with the last one.
+    pub fn share(&mut self, doc: &Document) -> SharedDoc {
+        let s = SharedDoc::new(doc, self.last.as_ref());
+        self.last = Some(s.clone());
+        s
     }
 
     /// Record the state *before* a change.
     pub fn push(&mut self, label: &str, doc: &Document, selection: &[ObjId], page: usize, pivot: &Pivot) {
-        self.undo.push(Snapshot { label: label.to_string(), doc: doc.clone(), selection: selection.to_vec(), page, pivot: pivot.clone(), open: None });
+        let doc = self.share(doc);
+        self.undo.push(Snapshot { label: label.to_string(), doc, selection: selection.to_vec(), page, pivot: pivot.clone(), open: None });
         if self.undo.len() > self.limit {
             let excess = self.undo.len() - self.limit;
             self.undo.drain(0..excess);
@@ -57,8 +69,9 @@ impl History {
 
     pub fn undo(&mut self, doc: &mut Document, selection: &mut Vec<ObjId>, page: &mut usize, pivot: &mut Pivot) -> Option<String> {
         let s = self.undo.pop()?;
-        self.redo.push(Snapshot { label: s.label.clone(), doc: doc.clone(), selection: selection.clone(), page: *page, pivot: pivot.take(), open: None });
-        doc.go_back_to(s.doc);
+        let now = self.share(doc);
+        self.redo.push(Snapshot { label: s.label.clone(), doc: now, selection: selection.clone(), page: *page, pivot: pivot.take(), open: None });
+        doc.go_back_to(s.doc.document());
         *selection = s.selection;
         *pivot = s.pivot;
         *page = s.page.min(doc.pages.len().saturating_sub(1));
@@ -68,8 +81,9 @@ impl History {
 
     pub fn redo(&mut self, doc: &mut Document, selection: &mut Vec<ObjId>, page: &mut usize, pivot: &mut Pivot) -> Option<String> {
         let s = self.redo.pop()?;
-        self.undo.push(Snapshot { label: s.label.clone(), doc: doc.clone(), selection: selection.clone(), page: *page, pivot: pivot.take(), open: None });
-        doc.go_back_to(s.doc);
+        let now = self.share(doc);
+        self.undo.push(Snapshot { label: s.label.clone(), doc: now, selection: selection.clone(), page: *page, pivot: pivot.take(), open: None });
+        doc.go_back_to(s.doc.document());
         *selection = s.selection;
         *pivot = s.pivot;
         *page = s.page.min(doc.pages.len().saturating_sub(1));

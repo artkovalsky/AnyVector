@@ -7,6 +7,9 @@
 //! drawing changes meanwhile. The first picture of a file that was opened is drawn there too, and
 //! the window shows its empty pages until then (#168). Everything else, an edit or a zoom command
 //! for example, draws the exact picture at once, and so does a drawing that is quick to draw.
+//!
+//! The picture is drawn in bands, by all the cores of the processor at the same time, and an edit
+//! draws only the part of it again where something changed (see `vector_render::parts`).
 
 use crate::docview::{DocView, ViewMode};
 use crate::settings::Settings;
@@ -14,16 +17,21 @@ use egui::{pos2, vec2, Color32, Painter, Rect, Stroke, Vec2};
 use kurbo::Affine;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use vector_core::cms;
-use vector_core::{Color, Document};
+use vector_core::shared::SharedDoc;
+use vector_core::{Color, Document, Object};
 use vector_render::known::Known;
-use vector_render::{RenderOptions, Renderer};
+use vector_render::{parts, RenderOptions, Renderer};
 
 /// A picture drawn in less than this is drawn in every frame of a gesture: it still leaves time for
 /// the rest of a 60th of a second.
 const QUICK: Duration = Duration::from_millis(6);
+
+/// And only when the whole frame then takes less than this, with the interface and the picture sent
+/// to the graphics card: on a slow computer those can take longer than the drawing (#200).
+const FRAME: Duration = Duration::from_millis(13);
 
 /// The zoom and the origin of a drawing window.
 pub type View = (f64, Vec2);
@@ -35,6 +43,8 @@ pub struct Made {
     pub scene: u64,
     /// A hash of all it depends on besides the view.
     pub content: u64,
+    /// A hash of all it depends on besides the view and the document.
+    pub look: u64,
     pub view: View,
     /// The time it took to draw.
     pub cost: Duration,
@@ -62,8 +72,9 @@ pub struct Proof {
     pub gamut: Option<[u8; 4]>,
 }
 
-/// The document as the worker threads draw it, and what they found out about it.
-pub type Copy = (Arc<Document>, Arc<Known>);
+/// The document as the worker threads draw it, and what they found out about it. The first of them
+/// makes it.
+pub type Copy = (SharedDoc, Arc<OnceLock<(Document, Arc<Known>)>>);
 
 /// The picture a worker thread is drawing for a drawing window. Dropped, the thread gives it up.
 pub struct Job {
@@ -85,12 +96,22 @@ pub fn moved(d: &mut DocView) {
     d.cache.moved = Some((d.zoom, d.origin));
 }
 
+/// Tells `d` how long the frame before the frame `now` took, in seconds, in case it got its picture.
+pub fn frame_took(d: &mut DocView, now: u64, took: Option<f32>) {
+    let Some((_, drawing)) = d.cache.shown.take_if(|s| s.0 < now) else { return };
+    let Some(took) = took.and_then(|t| Duration::try_from_secs_f32(t).ok()) else { return };
+    let rest = took.saturating_sub(drawing);
+    // one slow frame alone doesn't tell much
+    d.cache.rest = Some(d.cache.rest.map_or(rest, |r| (r * 3 + rest) / 4));
+}
+
 /// Whether the picture of `d` may come later: it is the first one of a file that was opened, or it
 /// shows the drawing as it is (`content`) from another view, which a gesture left, and drawing it
 /// again takes long.
 pub fn may_wait(d: &DocView, content: u64) -> bool {
     let c = &d.cache;
-    c.opened || c.key != 0 && c.tex.is_some() && c.moved == Some((d.zoom, d.origin)) && c.made.is_some_and(|m| m.content == content && m.cost > QUICK)
+    let long = |cost: Duration| cost > QUICK || c.rest.is_some_and(|rest| rest + cost > FRAME);
+    c.opened || c.key != 0 && c.tex.is_some() && c.moved == Some((d.zoom, d.origin)) && c.made.is_some_and(|m| m.content == content && long(m.cost))
 }
 
 /// Draws the picture `made` of `d` on a worker thread, unless one is being drawn: that one is shown
@@ -102,12 +123,11 @@ pub fn draw_later(renderer: &Renderer, ctx: &egui::Context, d: &mut DocView, key
     // 0 is for a drawing that changed: its picture would be given up
     d.cache.key = d.cache.key.max(1);
     // one copy of the document lasts for all the pictures of a gesture
-    let (doc, k) = d.cache.copy.get_or_insert_with(|| {
-        let doc = Arc::new(d.doc.clone());
-        let known = known(&doc, d.page);
-        (doc, known)
-    }).clone();
-    p.opts.known = Some(k);
+    if d.cache.copy.is_none() {
+        d.cache.copy = Some((d.history.share(&d.doc), Default::default()));
+    }
+    let Some((state, copy)) = d.cache.copy.clone() else { return false };
+    let page = d.page;
     let stop = Arc::new(AtomicBool::new(false));
     let mut renderer = renderer.clone();
     renderer.stop = Some(stop.clone());
@@ -120,11 +140,18 @@ pub fn draw_later(renderer: &Renderer, ctx: &egui::Context, d: &mut DocView, key
         while hold.load(Ordering::Relaxed) && !flag.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
         }
+        let (doc, k) = copy.get_or_init(|| {
+            let doc = state.document();
+            let known = known(&doc, page);
+            (doc, known)
+        });
+        p.opts.known = Some(k.clone());
         let t = Instant::now();
-        let pm = cms::with_engine(engine, || draw(&mut renderer, &doc, &p));
-        drop(doc);
-        if let Some(pm) = pm.filter(|_| !flag.load(Ordering::Relaxed)) {
-            let _ = tx.send((image_of(&pm), t.elapsed()));
+        // the window keeps a core for itself
+        let img = cms::with_engine(engine, || image(&renderer, doc, &p, whole(&p), threads(1)));
+        drop(copy);
+        if let Some(img) = img.filter(|_| !flag.load(Ordering::Relaxed)) {
+            let _ = tx.send((img, t.elapsed()));
         }
         // when nothing was sent, the window finds that out
         drop(tx);
@@ -150,6 +177,7 @@ pub fn take_finished(ctx: &egui::Context, d: &mut DocView, content: u64) {
     match j.rx.try_recv() {
         Ok((img, cost)) => {
             d.cache.job = None;
+            d.cache.state = d.cache.copy.as_ref().map(|c| c.0.clone());
             show(ctx, d, img, key, Made { cost, ..made });
             if d.cache.moved.is_none_or(|v| v == made.view) {
                 // the gesture has its exact picture
@@ -168,16 +196,133 @@ pub fn take_finished(ctx: &egui::Context, d: &mut DocView, content: u64) {
 /// Makes `img` the picture of `d`.
 pub fn show(ctx: &egui::Context, d: &mut DocView, img: egui::ColorImage, key: u64, made: Made) {
     match &mut d.cache.tex {
+        // (a texture of the right size is filled again, not made anew)
+        Some(t) if t.size() == img.size => t.set_partial([0, 0], img, egui::TextureOptions::NEAREST),
         Some(t) => t.set(img, egui::TextureOptions::NEAREST),
         None => d.cache.tex = Some(ctx.load_texture(format!("canvas{}", d.uid), img, egui::TextureOptions::NEAREST)),
     }
     d.cache.key = key;
     d.cache.made = Some(made);
     d.cache.opened = false;
+    d.cache.shown = Some((ctx.cumulative_frame_nr(), Duration::ZERO));
 }
 
-pub fn image_of(pm: &tiny_skia::Pixmap) -> egui::ColorImage {
-    egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data())
+/// How many threads draw a picture: one for each core, and no more than have something to do.
+pub fn cores() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
+}
+
+/// The threads that draw a picture in bands when `spare` cores are left for something else. `None`
+/// on a processor with one core: it draws the picture in one piece.
+pub fn threads(spare: usize) -> Option<usize> {
+    (cores() > 1).then(|| (cores() - spare).max(1))
+}
+
+/// All of the picture, as a part of it.
+pub fn whole(p: &Params) -> [u32; 4] {
+    [0, 0, p.size.0, p.size.1]
+}
+
+/// The pages the window shows and where each lies.
+fn pages_shown(doc: &Document, p: &Params) -> Vec<(usize, Affine)> {
+    if doc.settings.multipage_view && p.mode != ViewMode::Pixels {
+        crate::canvas::page_offsets(doc, p.page).into_iter().map(|(i, dv)| (i, p.view * Affine::translate(dv))).collect()
+    } else {
+        vec![(p.page, p.view)]
+    }
+}
+
+/// What of the picture must not be divided (see `parts`); `None` when it can't be drawn in parts.
+fn undivided(doc: &Document, p: &Params) -> Option<Vec<kurbo::Rect>> {
+    if matches!(p.mode, ViewMode::Pixels | ViewMode::PatternPreview) {
+        return None;
+    }
+    let mut all = vec![];
+    for (i, view) in pages_shown(doc, p) {
+        all.extend(parts::undivided(doc, i, view, &p.opts)?);
+    }
+    Some(all)
+}
+
+/// The part of the picture of `doc` to draw again when the window has the one from before an edit that
+/// made these `changes` (see `SharedDoc::changes`). `None` when it is better drawn as a whole.
+pub fn changed_part(changes: &[&Object], doc: &Document, p: &Params) -> Option<[u32; 4]> {
+    let shown = pages_shown(doc, p);
+    let [(_, view)] = shown[..] else { return None };
+    let boxes = changes.iter().map(|o| parts::ink(doc, o, view, &p.opts)).collect::<Option<Vec<_>>>()?;
+    let part = parts::to_draw(&boxes, &undivided(doc, p)?, p.size);
+    let area = |s: (u32, u32)| s.0 as u64 * s.1 as u64;
+    (area((part[2], part[3])) * 4 <= area(p.size) * 3).then_some(part)
+}
+
+/// Draws the part `part` (left, top, width and height) of the picture of `doc`, in one piece or in
+/// bands, by up to `threads` threads. The bands are the same for any number of threads: where they
+/// meet, a pixel at the edge of a shape can be a shade different, and a picture that comes later
+/// must be the one drawn at once.
+pub fn image(renderer: &Renderer, doc: &Document, p: &Params, part: [u32; 4], threads: Option<usize>) -> Option<egui::ColorImage> {
+    let [x, y, w, h] = part;
+    let size = [w as usize, h as usize];
+    // each band of the part is drawn like a window of its size
+    let band = |renderer: &mut Renderer, p: &Params, from: u32, to: u32, out: &mut [Color32]| {
+        let mut q = Params { size: (w, to - from), ..p.clone() };
+        if (x, y + from) != (0, 0) {
+            q.view = Affine::translate((-(x as f64), -((y + from) as f64))) * p.view;
+        }
+        let Some(pm) = draw(renderer, doc, &q) else { return false };
+        for (to, px) in out.iter_mut().zip(pm.data().chunks_exact(4)) {
+            *to = Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]);
+        }
+        true
+    };
+    let mut pixels = vec![Color32::TRANSPARENT; size[0] * size[1]];
+    let mut cuts = vec![0, h];
+    if threads.is_some() && w > 0 {
+        if let Some(und) = undivided(doc, p) {
+            let und: Vec<_> = und.iter().map(|r| *r - kurbo::Vec2::new(x as f64, y as f64)).collect();
+            // more bands than threads: some of them have more to draw than others
+            cuts = parts::bands(h, cores() as u32 * 2, 48, &und);
+        }
+    }
+    let ok = if cuts.len() <= 2 {
+        band(&mut renderer.clone(), p, 0, h, &mut pixels)
+    } else {
+        let mut p = p.clone();
+        p.opts.known.get_or_insert_with(|| known(doc, p.page));
+        let mut bands = vec![];
+        let mut rest = &mut pixels[..];
+        for c in cuts.windows(2) {
+            let (a, b) = rest.split_at_mut((c[1] - c[0]) as usize * size[0]);
+            bands.push((c[0], c[1], a));
+            rest = b;
+        }
+        let threads = threads.unwrap_or(1).min(bands.len());
+        let (bands, failed, engine) = (Mutex::new(bands), AtomicBool::new(false), cms::own());
+        let work = || {
+            let mut renderer = renderer.clone();
+            loop {
+                let next = bands.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((from, to, out)) = next else { return };
+                if !band(&mut renderer, &p, from, to, out) {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                let engine = engine.clone();
+                let work = &work;
+                // (when a thread can't be started, the others draw its bands)
+                let _ = std::thread::Builder::new().name("picture".into()).stack_size(8 << 20).spawn_scoped(s, move || match engine {
+                    Some(e) => cms::with_engine(e, work),
+                    None => work(),
+                });
+            }
+            work();
+        });
+        !failed.into_inner()
+    };
+    ok.then(|| egui::ColorImage::new(size, pixels))
 }
 
 /// To draw page `page` of `doc` again and again while nothing in it changes.
@@ -185,6 +330,12 @@ pub fn known(doc: &Document, page: usize) -> Arc<Known> {
     // Multipage view shows the other pages too
     let pages = if doc.settings.multipage_view { 0..doc.pages.len() } else { page..page + 1 };
     Arc::new(Known::new(doc, pages))
+}
+
+/// The same after an edit that made these `changes`, from what was `known` before it.
+pub fn still_known(known: &Known, doc: &Document, page: usize, changes: &[&Object]) -> Arc<Known> {
+    let pages = if doc.settings.multipage_view { 0..doc.pages.len() } else { page..page + 1 };
+    Arc::new(known.after(doc, pages, &changes.iter().map(|o| o.id).collect()))
 }
 
 /// Where the picture made for the view `from` belongs in `canvas` when the view is `to`.
@@ -347,7 +498,7 @@ mod tests {
 
     /// The picture of a drawing window, drawn in `cost`.
     fn made(d: &DocView, cost: Duration) -> Made {
-        Made { scene: 1, content: 2, view: (d.zoom, d.origin), cost }
+        Made { scene: 1, content: 2, look: 3, view: (d.zoom, d.origin), cost }
     }
 
     fn blank() -> egui::ColorImage {
@@ -376,6 +527,37 @@ mod tests {
         d.cache.made = Some(m);
         d.cache.key = 0;
         assert!(!may_wait(&d, 2), "a new picture was asked for");
+    }
+
+    /// A picture that is quick to draw waits too on a computer that needs long for the rest of the
+    /// frame, and goes on doing so while its frames don't get quicker (#200).
+    #[test]
+    fn a_slow_computer_waits_for_quick_pictures_too() {
+        let ctx = egui::Context::default();
+        let ms = Duration::from_millis;
+        let mut d = view();
+        let m = made(&d, ms(4));
+        show(&ctx, &mut d, blank(), 7, m);
+        moved(&mut d);
+        d.cache.shown = Some((5, ms(4)));
+        frame_took(&mut d, 5, Some(0.5));
+        assert!(d.cache.rest.is_none() && !may_wait(&d, 2), "the time of an earlier frame");
+        frame_took(&mut d, 6, Some(0.010));
+        assert!(!may_wait(&d, 2), "the frame was quick enough");
+        for nr in 7..20 {
+            d.cache.shown = Some((nr, ms(4)));
+            frame_took(&mut d, nr + 1, Some(0.024));
+        }
+        assert!(may_wait(&d, 2), "20 ms besides drawing");
+        // the pictures drawn by the threads: the frame didn't wait for them
+        d.cache.shown = Some((20, ms(0)));
+        frame_took(&mut d, 21, Some(0.020));
+        assert!(may_wait(&d, 2));
+        // a frame without a new picture tells nothing, nor does one that wasn't timed
+        frame_took(&mut d, 22, Some(0.001));
+        d.cache.shown = Some((22, ms(0)));
+        frame_took(&mut d, 23, None);
+        assert!(may_wait(&d, 2));
     }
 
     /// A thread that ends without a picture doesn't leave the window waiting for it.
@@ -417,7 +599,7 @@ mod tests {
     /// screen shows them, black ink black (#181); so does the page around a moved picture.
     #[test]
     fn black_ink_stays_black_under_the_gamut_warning_and_beside_the_picture() {
-        use vector_core::{Fill, ObjKind, Object, Outline, Style};
+        use vector_core::{Fill, ObjKind, Outline, Style};
         let k100 = Color::from_cmyk(0.0, 0.0, 0.0, 100.0);
         let mut doc = Document::new(200.0, 100.0);
         for (x, c) in [(0.0, k100), (100.0, Color::rgb(0, 255, 0))] {

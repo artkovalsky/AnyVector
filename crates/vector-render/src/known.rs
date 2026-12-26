@@ -8,7 +8,7 @@
 
 use kurbo::Rect;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use vector_core::document::Document;
 use vector_core::object::{blend_steps, BlendObj, Object};
@@ -24,7 +24,7 @@ pub struct Known {
 }
 
 /// Filled in when first needed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Facts {
     id: ObjId,
     visual: OnceLock<Rect>,
@@ -48,6 +48,26 @@ impl Known {
             }
         }
         Known { objects }
+    }
+
+    /// The same for `doc` after an edit that left the objects of its layers as they were, except
+    /// `changed`: what is known of the others stays true. (Before, each edit found out everything
+    /// again: with thousands of objects that was much of its time, #200.)
+    pub fn after(&self, doc: &Document, pages: impl IntoIterator<Item = usize>, changed: &HashSet<ObjId>) -> Known {
+        // an id that several objects have tells nothing
+        let mut by_id: HashMap<ObjId, Option<&Facts>> = HashMap::with_capacity(self.objects.len());
+        for f in self.objects.values() {
+            by_id.entry(f.id).and_modify(|x| *x = None).or_insert(Some(f));
+        }
+        let mut new = Known::new(doc, pages);
+        for o in doc.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.objects).filter(|o| !changed.contains(&o.id)) {
+            o.walk(&mut |x| {
+                if let (Some(to), Some(Some(from))) = (new.objects.get_mut(&address(x)), by_id.get(&x.id)) {
+                    *to = (*from).clone();
+                }
+            });
+        }
+        new
     }
 
     fn facts(&self, o: &Object) -> Option<&Facts> {

@@ -2803,6 +2803,9 @@ Windows Directory:	Diretório do Windows:
 TEMP directory:	Diretório TEMP:
 Application directory:	Diretório do aplicativo:
 Graphics adapter:	Adaptador gráfico:
+Graphics card:	Placa de vídeo:
+Integrated	Integrada
+Dedicated	Dedicada
 Unknown	Desconhecido
 Number of displays:	Número de monitores:
 Display {}:	Monitor {}:

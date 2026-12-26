@@ -2803,6 +2803,9 @@ Windows Directory:	Windows Dizini:
 TEMP directory:	TEMP dizini:
 Application directory:	Uygulama dizini:
 Graphics adapter:	Grafik bağdaştırıcısı:
+Graphics card:	Ekran kartı:
+Integrated	Tümleşik
+Dedicated	Harici
 Unknown	Bilinmiyor
 Number of displays:	Ekran sayısı:
 Display {}:	Ekran {}:

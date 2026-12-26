@@ -700,7 +700,7 @@ fn duplicate_distance(app: &mut AnyVectorApp, ui: &mut Ui, it: &Item) {
 
 /// The selection's bounds and its reference point (the object origin).
 fn origin(app: &AnyVectorApp) -> Option<(Rect, Point)> {
-    let bb = app.doc()?.selection_bounds()?;
+    let bb = app.doc()?.shown_selection_bounds()?;
     let a = app.dockers.ui.t_anchor;
     let (fx, fy) = ((a % 3) as f64 / 2.0, (a / 3) as f64 / 2.0);
     Some((bb, Point::new(bb.x0 + bb.width() * fx, bb.y0 + bb.height() * fy)))

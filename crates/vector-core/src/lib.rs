@@ -30,6 +30,7 @@ pub mod perspective;
 pub mod recent;
 pub mod scale;
 pub mod shaping;
+pub mod shared;
 pub mod style;
 pub mod sysfonts;
 pub mod text;

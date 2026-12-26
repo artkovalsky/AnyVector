@@ -1183,6 +1183,11 @@ pub fn current() -> Arc<Engine> {
     engine(&ColorSettings::default())
 }
 
+/// The conversion this thread has of its own (`with_settings`, `with_engine`), for a thread that helps it.
+pub fn own() -> Option<Arc<Engine>> {
+    OVERRIDE.with(|o| o.borrow().clone())
+}
+
 /// Run `f` with colors converted through `cs` on this thread (export of a document).
 pub fn with_settings<T>(cs: &ColorSettings, f: impl FnOnce() -> T) -> T {
     let e = engine(cs);

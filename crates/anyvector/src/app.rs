@@ -111,6 +111,8 @@ pub struct AnyVectorApp {
     pub gpu: String,
     /// The window can also be drawn without the graphics card (see `renderer.rs`).
     pub has_software_gpu: bool,
+    /// An integrated and a dedicated graphics card, for Options ▸ Global.
+    pub has_two_gpus: bool,
     pub splash: Option<crate::splash::Splash>,
     /// Linux (X11): the main window is maximized again if the desktop undid it.
     pub maximize_again: Option<crate::splash::MaximizeAgain>,
@@ -212,6 +214,7 @@ impl AnyVectorApp {
             outside: Default::default(),
             gpu: cc.wgpu_render_state.as_ref().map(|rs| gpu_name(&rs.adapter.get_info())).unwrap_or_else(|| crate::renderer::opengl_name(cc)),
             has_software_gpu: crate::renderer::has_software(cc),
+            has_two_gpus: crate::renderer::has_two_cards(cc),
         };
         // the outline of new objects, as the user left it (Outline Pen with nothing selected)
         app.ts.default_outline = app.settings.default_outline.clone();
@@ -689,7 +692,10 @@ impl eframe::App for AnyVectorApp {
         crate::session_end::prepare(self);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        for d in &mut self.docs {
+            crate::picture::frame_took(d, ui.ctx().cumulative_frame_nr(), frame.info().cpu_usage);
+        }
         #[cfg(windows)]
         crate::session_end::begin_frame();
         // colors show and convert through the active document's color profiles

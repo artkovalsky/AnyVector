@@ -303,7 +303,7 @@ pub fn object_info(app: &AnyVectorApp) -> String {
 
 fn object_details(app: &AnyVectorApp) -> String {
     let Some(d) = app.doc() else { return String::new() };
-    let Some(bb) = d.selection_bounds() else { return String::new() };
+    let Some(bb) = d.shown_selection_bounds() else { return String::new() };
     let u = d.doc.settings.unit;
     let dpi = d.doc.settings.measure();
     format!("W: {}  H: {}  Center: ({}, {})", u.format(bb.width(), dpi), u.format(bb.height(), dpi), u.format(bb.center().x, dpi), u.format(bb.center().y, dpi))

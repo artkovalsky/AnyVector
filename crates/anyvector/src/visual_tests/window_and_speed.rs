@@ -218,6 +218,336 @@ fn bench_heavy_drawing() {
     }
 }
 
+/// An edit that draws a part of the picture tells how long the whole takes at least: many objects
+/// pasted into an empty page are not quick to draw because the empty page was (#200).
+#[test]
+#[ignore]
+fn visual_a_part_that_takes_long_is_remembered() {
+    let mut h = smooth_harness();
+    let d = h.state_mut().doc_mut().unwrap();
+    d.cache.made.as_mut().expect("the empty page was drawn").cost = Duration::ZERO;
+    let objs = heavy_objects(d, 300);
+    d.add_objects("Pasted", objs);
+    h.step();
+    assert!(h.state().doc().unwrap().cache.made.unwrap().cost > Duration::ZERO);
+}
+
+/// Many objects at once and many pages (#200): selecting, moving, scaling,
+/// coloring, undoing, turning pages. The times go to the test's output (`--nocapture`).
+/// `ANYVECTOR_BENCH_OBJECTS` is how many objects the drawing has (2000).
+#[test]
+#[ignore]
+fn bench_many_objects() {
+    let n = std::env::var("ANYVECTOR_BENCH_OBJECTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000usize);
+    let button = |down: bool, pos: egui::Pos2| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: down, modifiers: egui::Modifiers::NONE };
+    let run = |h: &mut Harness<'_, AnyVectorApp>, what: &str, times: usize, act: &mut dyn FnMut(&mut Harness<'_, AnyVectorApp>, usize)| {
+        let mut f = Frames(vec![]);
+        for k in 0..times {
+            let t = Instant::now();
+            act(h, k);
+            h.step();
+            f.0.push(t.elapsed());
+        }
+        f.say(what);
+    };
+    let mut h = smooth_harness();
+    {
+        let d = h.state_mut().doc_mut().unwrap();
+        let objs = heavy_objects(d, n);
+        d.add_objects("Drawing", objs);
+        d.selection.clear();
+    }
+    (0..8).for_each(|_| h.step());
+    let c = h.state().doc().unwrap().canvas_rect.center();
+    let ids: Vec<_> = h.state().doc().unwrap().doc.pages[0].layers[0].objects.iter().map(|o| o.id).collect();
+    for (name, some) in [("a tenth", ids.iter().copied().step_by(10).collect::<Vec<_>>()), ("all", ids.clone())] {
+        run(&mut h, &format!("{name}: selected"), 1, &mut |h, _| h.state_mut().doc_mut().unwrap().selection = some.clone());
+        run(&mut h, &format!("{name}: pointer moves"), 10, &mut |h, k| move_to(h, c + egui::vec2(k as f32 * 7.0, k as f32 * 3.0)));
+        run(&mut h, &format!("{name}: zoom with the wheel"), 8, &mut |h, k| if k % 4 == 0 { wheel(h, if k == 0 { 1.0 } else { -1.0 }) });
+        (0..12).for_each(|_| h.step());
+        // dragged by the middle of the selection, then by its corner handle
+        let bb = {
+            let d = h.state().doc().unwrap();
+            let b = d.doc.selection_bounds(&d.selection).unwrap();
+            d.to_screen_rect(b)
+        };
+        for (what, from) in [("moved", c), ("scaled", bb.max + egui::vec2(6.0, 6.0))] {
+            h.state_mut().doc_mut().unwrap().selection = some.clone();
+            move_to(&mut h, from);
+            h.step();
+            h.input_mut().events.push(button(true, from));
+            h.step();
+            run(&mut h, &format!("{name}: being {what}"), 10, &mut |h, k| move_to(h, from + egui::vec2(-4.0, -3.0) * (k + 2) as f32));
+            let dragging = matches!(h.state().ts.drag, crate::tools::Drag::Transform { .. });
+            run(&mut h, &format!("{name}: {what}, dropped ({dragging})"), 1, &mut |h, _| h.input_mut().events.push(button(false, from + egui::vec2(-44.0, -33.0))));
+            (0..4).for_each(|_| h.step());
+            run(&mut h, &format!("{name}: {what}, undone"), 1, &mut |h, _| h.state_mut().run(Cmd::Undo));
+            (0..4).for_each(|_| h.step());
+        }
+        h.state_mut().doc_mut().unwrap().selection = some.clone();
+        run(&mut h, &format!("{name}: another color"), 2, &mut |h, k| {
+            h.state_mut().doc_mut().unwrap().modify("Fill", |doc, sel| {
+                for id in sel.iter() {
+                    let Some(o) = doc.find_mut(*id) else { continue };
+                    o.style.fill = Fill::Solid(Color::rgb(200, 30 * k as u8, 60));
+                }
+            });
+        });
+        (0..4).for_each(|_| h.step());
+        for (what, cmd) in [("duplicated", Cmd::Duplicate), ("to the back", Cmd::Order(vector_core::ops::Order::ToBack)), ("deleted", Cmd::Delete)] {
+            h.state_mut().doc_mut().unwrap().selection = some.clone();
+            run(&mut h, &format!("{name}: {what}"), 1, &mut |h, _| h.state_mut().run(cmd.clone()));
+            h.state_mut().run(Cmd::Undo);
+            (0..4).for_each(|_| h.step());
+        }
+    }
+    // 20 pages
+    {
+        let d = h.state_mut().doc_mut().unwrap();
+        d.selection.clear();
+        d.modify("Pages", |doc, _| {
+            let (w, hh) = (doc.pages[0].width, doc.pages[0].height);
+            for _ in 0..19 {
+                let at = doc.pages.len();
+                doc.add_page(at, w, hh);
+            }
+        });
+        for page in 1..20 {
+            d.page = page;
+            let objs = heavy_objects(d, n / 4);
+            d.doc.pages[page].layers[0].objects = objs;
+        }
+        d.after_change();
+        d.page = 0;
+    }
+    (0..8).for_each(|_| h.step());
+    run(&mut h, "20 pages: the next page", 5, &mut |h, k| h.state_mut().doc_mut().unwrap().page = k + 1);
+    (0..8).for_each(|_| h.step());
+    run(&mut h, "20 pages: pointer moves", 10, &mut |h, k| move_to(h, c + egui::vec2(k as f32 * 7.0, k as f32 * 3.0)));
+    let one = h.state().doc().unwrap().doc.pages[5].layers[0].objects[n / 8].id;
+    run(&mut h, "20 pages: one edit", 4, &mut |h, k| {
+        let dx = if k % 2 == 0 { 1.0 } else { -1.0 };
+        h.state_mut().doc_mut().unwrap().modify("Nudge", |doc, _| doc.transform_objects(&[one], Affine::translate((dx, 0.0))));
+    });
+}
+
+/// What everyday work costs with next to nothing in the drawing (#200): the pointer moves, a
+/// rectangle is drawn, zoomed, panned and moved. Each frame is timed with the triangles made of it,
+/// which the window needs too; the texture bytes are what goes to the graphics card.
+/// `ANYVECTOR_BENCH_OBJECTS` puts that many objects on the page first, `ANYVECTOR_BENCH_ROUNDS`
+/// repeats it all (for a profiler).
+#[test]
+#[ignore]
+fn bench_everyday_work() {
+    let number = |v: &str, or: usize| std::env::var(v).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let mut h = smooth_harness();
+    {
+        let d = h.state_mut().doc_mut().unwrap();
+        let objs = heavy_objects(d, number("ANYVECTOR_BENCH_OBJECTS", 0));
+        if !objs.is_empty() {
+            d.add_objects("Drawing", objs);
+        }
+        d.selection.clear();
+    }
+    (0..60).for_each(|_| h.step());
+    let c = h.state().doc().unwrap().canvas_rect.center();
+    #[derive(Default)]
+    struct Cost(Vec<f64>, Vec<f64>, usize, usize);
+    fn frame(h: &mut Harness<'_, AnyVectorApp>, out: &mut Cost) {
+        let t = Instant::now();
+        h.step();
+        out.0.push(t.elapsed().as_secs_f64() * 1000.0);
+        let shapes = h.output().shapes.clone();
+        let t = Instant::now();
+        let made = h.ctx.tessellate(shapes, 1.0);
+        out.1.push(t.elapsed().as_secs_f64() * 1000.0);
+        out.2 = made.iter().map(|p| if let egui::epaint::Primitive::Mesh(m) = &p.primitive { m.vertices.len() } else { 0 }).sum();
+        out.3 = made.len();
+    }
+    let say = |what: &str, c: &mut Cost| {
+        let mid = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2], v[v.len() - 1])
+        };
+        let ((a, worst), (b, _)) = (mid(&mut c.0), mid(&mut c.1));
+        eprintln!("{what:<28} {:>4} frames: ui+picture {a:>6.2} ms (worst {worst:>6.2}), triangles {b:>5.2} ms, {} vertices, {} meshes", c.0.len(), c.2, c.3);
+    };
+    let button = |b: egui::PointerButton, down: bool, pos: egui::Pos2| egui::Event::PointerButton { pos, button: b, pressed: down, modifiers: egui::Modifiers::NONE };
+    let rounds = number("ANYVECTOR_BENCH_ROUNDS", 1);
+    let mut all: [Cost; 6] = Default::default();
+    for _ in 0..rounds {
+        for k in 0..60 {
+            move_to(&mut h, c + egui::vec2(k as f32 * 3.0, k as f32));
+            frame(&mut h, &mut all[0]);
+        }
+        // draw a rectangle
+        h.state_mut().set_tool(crate::tools::ToolId::Rectangle);
+        move_to(&mut h, c);
+        h.step();
+        h.input_mut().events.push(button(egui::PointerButton::Primary, true, c));
+        h.step();
+        for k in 1..=40 {
+            move_to(&mut h, c + egui::vec2(k as f32 * 4.0, k as f32 * 3.0));
+            frame(&mut h, &mut all[1]);
+        }
+        h.input_mut().events.push(button(egui::PointerButton::Primary, false, c + egui::vec2(160.0, 120.0)));
+        for _ in 0..3 {
+            frame(&mut h, &mut all[2]);
+        }
+        h.state_mut().set_tool(crate::tools::ToolId::Pick);
+        h.step();
+        for lines in [1.0, 1.0, -1.0, -1.0] {
+            wheel(&mut h, lines);
+            for _ in 0..8 {
+                frame(&mut h, &mut all[3]);
+            }
+        }
+        (0..20).for_each(|_| h.step());
+        move_to(&mut h, c);
+        h.input_mut().events.push(button(egui::PointerButton::Middle, true, c));
+        h.step();
+        for k in 1..=40i32 {
+            move_to(&mut h, c + egui::vec2(9.0, 5.0) * (20 - (k - 20).abs()) as f32);
+            frame(&mut h, &mut all[4]);
+        }
+        h.input_mut().events.push(button(egui::PointerButton::Middle, false, c));
+        (0..20).for_each(|_| h.step());
+        // the rectangle, still selected, moved
+        let at = c + egui::vec2(60.0, 40.0);
+        move_to(&mut h, at);
+        h.step();
+        h.input_mut().events.push(button(egui::PointerButton::Primary, true, at));
+        h.step();
+        for k in 1..=40i32 {
+            move_to(&mut h, at + egui::vec2(5.0, 3.0) * (20 - (k - 20).abs()) as f32);
+            frame(&mut h, &mut all[5]);
+        }
+        h.input_mut().events.push(button(egui::PointerButton::Primary, false, at));
+        h.step();
+        h.state_mut().run(Cmd::Undo);
+        (0..10).for_each(|_| h.step());
+    }
+    for (what, c) in ["pointer moves", "rectangle being drawn", "rectangle done", "zoom with the wheel", "pan", "object being moved"].iter().zip(&mut all) {
+        say(what, c);
+    }
+}
+
+// ---- pictures drawn in parts (#200) ----
+
+/// Objects with the effects that need care when a picture is drawn in parts, over the page of `d`.
+fn careful_objects(d: &mut crate::docview::DocView) -> Vec<Object> {
+    use vector_core::object::{BevelEffect, BlockShadow, ExtrudeEffect, TableObj};
+    use vector_core::style::{ArrowHead, OutlinePosition};
+    let pr = d.page_ref().rect();
+    let mut out = vec![];
+    for i in 0..14 {
+        let at = Affine::translate((pr.x0 + pr.width() * (0.06 + 0.24 * (i % 4) as f64), pr.y0 + pr.height() * (0.04 + 0.24 * (i / 4) as f64)));
+        let (w, h) = (pr.width() * 0.17, pr.height() * 0.15);
+        let mut st = Style { fill: Fill::Solid(Color::rgb(220, (i * 17) as u8, 90)), ..Default::default() };
+        st.outline.width = 5.0;
+        st.outline.color = Some(Color::rgb(0, 60, 120));
+        let kind = ObjKind::Polygon(PolygonShape { w, h, sides: 5, kind: PolygonKind::Star, sharpness: 53.0, nodes: Default::default() });
+        let mut o = Object::new(d.doc.new_id(), kind, at, st);
+        let e = &mut o.effects;
+        match i {
+            0 => o.style.outline.position = OutlinePosition::Inside,
+            1 => o.style.outline.position = OutlinePosition::Outside,
+            2 => e.inner_shadow = Some(DropShadow { inner: true, ..Default::default() }),
+            3 => e.drop_shadow = Some(DropShadow::default()),
+            4 => e.bevel = Some(BevelEffect::default()),
+            5 => e.block_shadow = Some(BlockShadow::default()),
+            6 => e.extrude = Some(ExtrudeEffect::default()),
+            7 => e.contour = Some(ContourEffect::default()),
+            8 => o.kind = ObjKind::Table(TableObj::new(3, 3, w, h)),
+            9 => o.style.fill = Fill::Gradient(Gradient { kind: vector_core::style::GradientKind::Conical, ..Gradient::linear(Color::BLACK, Color::WHITE) }),
+            10 => o.style.transparency = vector_core::style::Transparency::Uniform(40.0),
+            11 => (o.style.outline.start_arrow, o.style.outline.end_arrow) = (Some(ArrowHead::Triangle), Some(ArrowHead::Triangle)),
+            12 => o.style.outline.dash = vec![3.0, 2.0],
+            _ => o.kind = ObjKind::Text(TextObj::artistic("Agf", CharFormat { size: h, ..Default::default() })),
+        }
+        out.push(o);
+    }
+    out
+}
+
+/// How far two pictures are from each other: the largest difference of a value and how many pixels
+/// differ by more than the smoothing of an edge rounds. (Of the 576000 pixels of a picture up to
+/// 300 at the edges of cut curves may.)
+fn apart(a: &egui::ColorImage, b: &egui::ColorImage) -> (u8, usize) {
+    assert_eq!(a.size, b.size);
+    let mut far = (0, 0);
+    for (p, q) in a.pixels.iter().zip(&b.pixels) {
+        let d = p.to_array().iter().zip(q.to_array()).map(|(x, y)| x.abs_diff(y)).max().unwrap_or(0);
+        far = (far.0.max(d), far.1 + (d > 20) as usize);
+    }
+    far
+}
+
+/// Many cores at once, and only the part where something changed, give the picture that one core
+/// draws in one go.
+#[test]
+fn a_picture_in_parts_is_the_whole_picture() {
+    use crate::picture::{changed_part, image, whole, Params};
+    use vector_core::shared::SharedDoc;
+    let mut d = crate::docview::DocView::new(vector_core::Document::new(600.0, 400.0), "Test".into(), 10);
+    let mut objs = heavy_objects(&mut d, 240);
+    objs.extend(careful_objects(&mut d));
+    let careful: Vec<_> = objs[240..].iter().map(|o| o.id).collect();
+    d.doc.pages[0].layers[0].objects = objs;
+    let size = (900, 640);
+    let r = vector_render::Renderer::new();
+    let params = |zoom: f64, x: f64, y: f64, wireframe: bool| {
+        let view = Affine::translate((x, y)) * Affine::scale(zoom);
+        let opts = vector_render::RenderOptions { wireframe, page_border: true, ..Default::default() };
+        Params { page: 0, mode: crate::docview::ViewMode::Enhanced, size, view, scale: zoom, opts, proof: None }
+    };
+    let views = [params(1.4, 20.3, 30.7, false), params(3.7, -640.2, -410.9, false), params(1.4, 20.3, 30.7, true)];
+    let close = |got: &egui::ColorImage, want: &egui::ColorImage, what: &str| {
+        let (far, n) = apart(got, want);
+        eprintln!("{what}: {n} pixels differ, the most by {far}");
+        assert!(n <= 300 && far <= 80, "{what}: {n} pixels differ, the most by {far}");
+    };
+    for (i, p) in views.iter().enumerate() {
+        let want = image(&r, &d.doc, p, whole(p), None).unwrap();
+        let bands = image(&r, &d.doc, p, whole(p), Some(8)).unwrap();
+        close(&bands, &want, &format!("view {i}, all cores"));
+        assert!(image(&r, &d.doc, p, whole(p), Some(3)).unwrap() == bands, "view {i}: fewer threads draw the same");
+    }
+    // one edit after the other: the picture before it, and over it what the edit changed
+    let first = SharedDoc::new(&d.doc, None);
+    let mut in_parts = 0;
+    for (i, p) in views[..2].iter().enumerate() {
+        let before = image(&r, &d.doc, p, whole(p), Some(8)).unwrap();
+        for (k, _) in d.doc.pages[0].layers[0].objects.iter().map(|o| o.id).enumerate().filter(|(_, id)| *id % 23 == 0 || careful.contains(id)) {
+            for edit in ["moved", "deleted", "colored"] {
+                let mut doc = d.doc.clone();
+                let o = &mut doc.pages[0].layers[0].objects;
+                match edit {
+                    "moved" => o[k].apply_transform(Affine::translate((31.0, -17.5))),
+                    "deleted" => drop(o.remove(k)),
+                    _ => o[k].style.fill = Fill::Solid(Color::rgb(10, 200, 30)),
+                }
+                let now = SharedDoc::new(&doc, Some(&first));
+                let changes = first.changes(&now, 1000).expect("only objects changed");
+                let Some(part) = changed_part(&changes, &doc, p) else { continue };
+                in_parts += 1;
+                let want = image(&r, &doc, p, whole(p), None).unwrap();
+                let mut got = before.clone();
+                if part[2] > 0 {
+                    let new = image(&r, &doc, p, part, Some(8)).unwrap();
+                    for (row, from) in new.pixels.chunks_exact(new.size[0]).enumerate() {
+                        let at = (part[1] as usize + row) * got.size[0] + part[0] as usize;
+                        got.pixels[at..at + from.len()].copy_from_slice(from);
+                    }
+                }
+                let (far, n) = apart(&got, &want);
+                assert!(n <= 300 && far <= 80, "view {i}, object {k} {edit}: {n} pixels differ, the most by {far}, part {part:?}");
+            }
+        }
+    }
+    assert!(in_parts > 60, "{in_parts} edits were drawn in parts");
+}
+
 // ---- frames only when something happens (#174) ----
 
 /// Lets `secs` seconds pass after the last frame as the event loop does: only the frames the window
@@ -958,7 +1288,7 @@ fn visual_hardware_acceleration() {
         app.pending.clear();
         app
     });
-    let kind = |way: Way| way.selector()(&adapters, None).map(|a| a.get_info().device_type);
+    let kind = |way: Way| way.selector(Default::default())(&adapters, None).map(|a| a.get_info().device_type);
     let software = adapters.iter().any(|a| a.get_info().device_type == DeviceType::Cpu);
     let card = adapters.iter().any(|a| a.get_info().device_type != DeviceType::Cpu);
     eprintln!("card: {:?}, software: {:?}", kind(Way::Card), kind(Way::Software));
@@ -976,6 +1306,27 @@ fn visual_hardware_acceleration() {
     let gpu = h.state().gpu.clone();
     assert!(h.query_by_label_contains(&gpu).is_some(), "the adapter in use: {gpu}");
     save(&mut h, "168_hardware_acceleration");
+    // the graphics card, on a computer with two
+    use crate::settings::GraphicsCard;
+    let kinds: Vec<_> = adapters.iter().map(|a| a.get_info().device_type).collect();
+    eprintln!("adapters: {:?}", adapters.iter().map(|a| (a.get_info().name, a.get_info().device_type)).collect::<Vec<_>>());
+    assert_eq!(h.state().has_two_gpus, kinds.contains(&DeviceType::DiscreteGpu) && kinds.contains(&DeviceType::IntegratedGpu));
+    if h.state().has_two_gpus {
+        for (card, kind) in [(GraphicsCard::Integrated, DeviceType::IntegratedGpu), (GraphicsCard::Dedicated, DeviceType::DiscreteGpu)] {
+            assert!(Way::Card.selector(card)(&adapters, None).is_ok_and(|a| a.get_info().device_type == kind), "{card:?}");
+        }
+    }
+    for two in [false, true] {
+        h.state_mut().has_two_gpus = two;
+        h.step();
+        h.get_by_value("Automatic").click();
+        settle(&mut h);
+        assert_eq!(h.query_by_label("Integrated").is_some(), two);
+    }
+    h.get_by_label("Integrated").click();
+    settle(&mut h);
+    assert_eq!(h.state().settings.graphics_card, GraphicsCard::Integrated);
+    save(&mut h, "200_graphics_card");
     // a system without a software adapter leaves nothing to choose
     h.state_mut().has_software_gpu = false;
     h.step();

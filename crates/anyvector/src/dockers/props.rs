@@ -2607,7 +2607,7 @@ fn summary(app: &mut AnyVectorApp, ui: &mut Ui, o: &Object) {
     let u = d.doc.settings.unit;
     let dpi = d.doc.settings.measure();
     let layer = d.doc.locate(o.id).map(|(p, l, _)| d.doc.pages[p].layers[l].name.clone()).unwrap_or_default();
-    let bb = d.selection_bounds();
+    let bb = d.shown_selection_bounds();
     let num = |v: f64| format!("{:.2}", u.to_unit(v, dpi));
     let ab = if u == Unit::Inches { "in" } else { u.suffix() };
     let mut lines: Vec<(&str, String)> = vec![

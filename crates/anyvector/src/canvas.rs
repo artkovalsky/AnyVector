@@ -291,7 +291,6 @@ fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: 
     let d = &mut app.docs[ai];
     let mut h = std::collections::hash_map::DefaultHasher::new();
     d.uid.hash(&mut h);
-    d.history.revision.hash(&mut h);
     (pw, ph).hash(&mut h);
     ppp.to_bits().hash(&mut h);
     (d.view_mode as u8).hash(&mut h);
@@ -308,12 +307,18 @@ fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: 
     // the fonts of a drawing opened meanwhile may show in this one too
     vector_core::text::fonts_version().hash(&mut h);
     ts.font_preview.key(d.uid).hash(&mut h);
+    let look = h.finish();
+    d.history.revision.hash(&mut h);
     let content = h.finish();
     d.zoom.to_bits().hash(&mut h);
     d.origin.x.to_bits().hash(&mut h);
     d.origin.y.to_bits().hash(&mut h);
     let key = h.finish() | 1;
     picture::take_finished(ctx, d, content);
+    if d.cache.key == 0 {
+        // the document may have changed without a new revision
+        d.cache.selected.take();
+    }
     if d.cache.key == key && d.cache.tex.is_some() {
         return;
     }
@@ -355,24 +360,59 @@ fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: 
     let mut p = picture::Params { page: d.page, mode: d.view_mode, size: (pw, ph), view, scale: d.zoom * ppp as f64, opts, proof };
     // the picture shows the document itself, not a copy with something not yet done to it
     let itself = ts.ime.preview_for(d.uid).is_none() && ts.font_preview.doc(d.uid).is_none();
-    let made = picture::Made { scene, content, view: (d.zoom, d.origin), cost: std::time::Duration::ZERO };
+    let made = picture::Made { scene, content, look, view: (d.zoom, d.origin), cost: std::time::Duration::ZERO };
     // Options ▸ Display ▸ Interruptible refresh turned off: the window waits for its picture
     if settings.interruptible_refresh && itself && picture::may_wait(d, content) && picture::draw_later(&ts.renderer, ctx, d, key, made, p.clone()) {
         return;
     }
     let started = std::time::Instant::now();
     // the drawing is as it was, only seen from elsewhere: keep what is found out about it
-    if d.cache.key != 0 && itself && d.cache.made.is_some_and(|m| m.content == content) {
+    let same = d.cache.key != 0 && itself && d.cache.made.is_some_and(|m| m.content == content);
+    let known = if same { None } else { d.cache.known.take() };
+    // an edit seen from where the last picture was: only what changed is drawn
+    let mut part = None;
+    if !itself {
+        d.cache.state = None;
+    } else if !(same && d.cache.state.is_some()) {
+        let now = d.history.share(&d.doc);
+        let was = d.cache.state.replace(now.clone());
+        let last = d.cache.made.filter(|m| d.cache.key != 0 && m.scene == scene && m.look == look && m.view == made.view);
+        if let (Some(was), Some(last)) = (was, last.filter(|_| d.cache.tex.is_some())) {
+            if let Some(changes) = was.changes(&now, 1000) {
+                d.cache.known = known.map(|k| picture::still_known(&k, &d.doc, d.page, &changes));
+                part = picture::changed_part(&changes, &d.doc, &p).map(|part| (part, last.cost));
+            }
+        }
+    }
+    if itself {
         p.opts.known = Some(d.cache.known.get_or_insert_with(|| picture::known(&d.doc, d.page)).clone());
-    } else {
-        d.cache.known = None;
     }
     // an input method composing (#147): the drawing shows the text as it will be once committed;
     // a font pointed at in a list (#187): as it will be with that font
     let doc = ts.ime.preview_for(d.uid).map(|p| &p.doc).or_else(|| ts.font_preview.doc(d.uid)).unwrap_or(&d.doc);
-    let Some(pm) = picture::draw(&mut ts.renderer, doc, &p) else { return };
-    let img = picture::image_of(&pm);
-    picture::show(ctx, d, img, key, picture::Made { cost: started.elapsed(), ..made });
+    if let Some((part, cost)) = part {
+        if part[2] > 0 && part[3] > 0 {
+            let Some(img) = picture::image(&ts.renderer, doc, &p, part, picture::threads(0)) else {
+                // the texture is of the state before
+                (d.cache.key, d.cache.state) = (0, None);
+                return;
+            };
+            if let Some(t) = &mut d.cache.tex {
+                t.set_partial([part[0] as usize, part[1] as usize], img, egui::TextureOptions::NEAREST);
+            }
+        }
+        // (a gesture draws all of it: that takes at least as long as this part did)
+        (d.cache.key, d.cache.made) = (key, Some(picture::Made { cost: cost.max(started.elapsed()), ..made }));
+    } else {
+        let Some(img) = picture::image(&ts.renderer, doc, &p, picture::whole(&p), picture::threads(0)) else {
+            d.cache.state = None;
+            return;
+        };
+        let cost = started.elapsed();
+        picture::show(ctx, d, img, key, picture::Made { cost, ..made });
+        // the frame waited for it
+        d.cache.shown = Some((ctx.cumulative_frame_nr(), cost));
+    }
     ts.font_preview.drawn(d.uid, started.elapsed());
     (d.cache.moved, d.cache.job, d.cache.copy, d.cache.refresh) = (None, None, None, false);
 }

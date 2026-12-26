@@ -2803,6 +2803,9 @@ Windows Directory:	Adresář Windows:
 TEMP directory:	Adresář TEMP:
 Application directory:	Adresář aplikace:
 Graphics adapter:	Grafický adaptér:
+Graphics card:	Grafická karta:
+Integrated	Integrovaná
+Dedicated	Samostatná
 Unknown	Neznámé
 Number of displays:	Počet monitorů:
 Display {}:	Monitor {}:

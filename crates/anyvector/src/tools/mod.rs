@@ -10,6 +10,7 @@ pub mod ids;
 pub mod ime;
 mod interact;
 pub mod letters;
+pub mod outlines;
 pub(crate) mod overlay;
 pub mod perspective;
 mod shape_edit;

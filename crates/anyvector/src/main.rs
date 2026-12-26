@@ -131,7 +131,7 @@ fn main() -> eframe::Result<()> {
     taskbar::name_process();
     let settings = settings::Settings::load();
     let ways = renderer::ways(std::env::var(renderer::ENV).ok().as_deref(), settings.hardware_accel);
-    renderer::run_first(&ways, run).unwrap_or_else(|failed| {
+    renderer::run_first(&ways, |way, failed, started| run(way, settings.graphics_card, failed, started)).unwrap_or_else(|failed| {
         i18n::init(&settings.language);
         renderer::say_no_window(&failed);
         std::process::exit(1)
@@ -140,7 +140,7 @@ fn main() -> eframe::Result<()> {
 
 /// Opens the window drawn in this `way` and runs AnyVector until it closes. `failed` says why the ways before it didn't
 /// work; `started` is set once the renderer works and the app is being created.
-fn run(way: renderer::Way, failed: &[String], started: std::sync::Arc<std::sync::atomic::AtomicBool>) -> eframe::Result<()> {
+fn run(way: renderer::Way, card: settings::GraphicsCard, failed: &[String], started: std::sync::Arc<std::sync::atomic::AtomicBool>) -> eframe::Result<()> {
     let opengl = way == renderer::Way::OpenGl;
     #[cfg(target_os = "linux")]
     if opengl && !failed.is_empty() {
@@ -151,7 +151,7 @@ fn run(way: renderer::Way, failed: &[String], started: std::sync::Arc<std::sync:
     #[cfg(not(target_os = "linux"))]
     let _ = failed;
     let mut options = native_options(splash::transparent(opengl));
-    way.set_up(&mut options);
+    way.set_up(card, &mut options);
     eframe::run_native(
         vector_core::APP_NAME,
         options,

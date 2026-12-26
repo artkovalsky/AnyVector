@@ -2000,7 +2000,6 @@ impl AnyVectorApp {
                 } else {
                     crate::fountain::keep_node(self, |d| {
                         d.undo();
-                        d.cache.key = 0;
                     });
                     self.edits_in_one_window();
                 }
@@ -2008,7 +2007,6 @@ impl AnyVectorApp {
             Cmd::Redo => {
                 crate::fountain::keep_node(self, |d| {
                     d.redo();
-                    d.cache.key = 0;
                 });
                 self.edits_in_one_window();
             }
@@ -2106,6 +2104,9 @@ impl AnyVectorApp {
                     self.modify_sel("Delete", |doc, sel| {
                         let ids = doc.outermost(&std::mem::take(sel));
                         let locked = doc.locked_within(&ids);
+                        // those in no group, blend or PowerClip all at once
+                        let loose: std::collections::HashSet<_> = ids.iter().copied().collect();
+                        doc.remove_top_level(|o| !o.locked && loose.contains(&o.id));
                         for id in ids {
                             if locked.contains(&id) || !doc.find(id).is_some_and(|o| !o.locked) {
                                 continue;
