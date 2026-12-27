@@ -470,6 +470,9 @@ mod tests {
         s.into_bytes()
     }
 
+    /// So long the system's own memory for a connection can take to fill up: 20 to 30 seconds on GitHub's machines.
+    const FULL: Duration = Duration::from_secs(120);
+
     fn end(s: &Sending) -> Result<End, String> {
         let start = Instant::now();
         loop {
@@ -547,7 +550,7 @@ mod tests {
         machine.read_exact(&mut got).unwrap();
         let start = Instant::now();
         while !s.is_waiting() {
-            assert!(start.elapsed() < Duration::from_secs(30) && s.poll().is_none());
+            assert!(start.elapsed() < FULL && s.poll().is_none());
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(s.done() < 1.0, "most of the job is still here");
@@ -570,7 +573,7 @@ mod tests {
         let mut machine = l.accept().unwrap().0;
         let start = Instant::now();
         while !s.is_waiting() {
-            assert!(start.elapsed() < Duration::from_secs(30) && s.poll().is_none());
+            assert!(start.elapsed() < FULL && s.poll().is_none());
             std::thread::sleep(Duration::from_millis(10));
         }
         s.stop();
@@ -585,8 +588,10 @@ mod tests {
             all.store(true, Relaxed);
             got
         });
+        let stopped = Instant::now();
         s.wait_stopped();
-        assert!(start.elapsed() < Duration::from_secs(30) && taken.load(Relaxed), "it did not wait");
+        assert!(taken.load(Relaxed), "it did not wait");
+        assert!(stopped.elapsed() < Duration::from_secs(30), "it waited too long");
         stopped_cleanly(&machine.join().unwrap(), &data);
     }
 
