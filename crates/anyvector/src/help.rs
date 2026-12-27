@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 /// The release notes of this version on this system (also shown by Help ▸ Updates).
 #[cfg(windows)]
-const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.8.0-windows.md");
+const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.8.1-windows.md");
 #[cfg(not(windows))]
-const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.2.0-linux.md");
+const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.2.1-linux.md");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
