@@ -1,11 +1,13 @@
 # AnyVector — Status
 
-Last updated: 2026-12-25.
+Last updated: 2026-12-27.
 
 ## Version history
 
 | Version | Date | What it brings |
 | --- | --- | --- |
+| [0.8.1 for Windows](RELEASE-NOTES-0.8.1-windows.md) | 2026-12-27 | Faster with large drawings: smoother drags, large edits that don't freeze the window, less memory for Undo, pages prepared ahead; a choice of graphics card. |
+| [0.2.1 for Linux](RELEASE-NOTES-0.2.1-linux.md) | 2026-12-27 | The same as 0.8.1 for Windows. |
 | [0.8.0 for Windows](RELEASE-NOTES-0.8.0-windows.md) | 2026-12-25 | No more lost work (questions before a file is replaced or a window closes, backups of their own); typed values stay; Send to Cutter, Extrude handles, Toggle View, Quick Dimensions, Divide Rectangle, Distribute commands, templates and Esperanto; experimental `.cdr` for CorelDRAW X5 and later; blends, contours, guidelines, Interactive Fill, perspective, PowerClip, fonts and exports corrected. |
 | [0.2.0 for Linux](RELEASE-NOTES-0.2.0-linux.md) | 2026-12-25 | The same as 0.8.0 for Windows. |
 | [0.7.1 for Windows](RELEASE-NOTES-0.7.1-windows.md) | 2026-12-02 | Tracing a bitmap no longer freezes AnyVector and gives clean outlines (corners, smooth curves, the picture's own colors); Detailed Logo keeps more detail; the document palette's hint leaves its arrows free. |
