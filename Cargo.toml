@@ -8,6 +8,7 @@ members = [
     "xtask",
 ]
 # vendor/egui is egui 0.37.0 with AnyVector's user interface translator (see vendor/egui/README.md)
+# vendor/egui-wgpu is egui-wgpu 0.37.0 with a faster shader for Windows' software adapter (see vendor/egui-wgpu/README.md)
 # vendor/kurbo is kurbo 0.13.1 with a fix for a curve fitting hang, issue #102 (see vendor/kurbo/README.md)
 exclude = ["vendor"]
 
@@ -71,5 +72,6 @@ strip = true
 
 [patch.crates-io]
 egui = { path = "vendor/egui" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
 kurbo = { path = "vendor/kurbo" }
 tiny-skia = { path = "vendor/tiny-skia" }

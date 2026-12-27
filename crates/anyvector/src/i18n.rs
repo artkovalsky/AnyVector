@@ -694,7 +694,7 @@ pub fn installer_choice() -> Option<(Lang, String)> {
 }
 
 #[cfg(windows)]
-fn reg_string(root: windows::Win32::System::Registry::HKEY, sub: &str, name: &str) -> Option<String> {
+pub(crate) fn reg_string(root: windows::Win32::System::Registry::HKEY, sub: &str, name: &str) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let (sub, value) = (HSTRING::from(sub), HSTRING::from(name));

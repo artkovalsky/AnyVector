@@ -2804,6 +2804,11 @@ TEMP directory:	TEMP 目录：
 Application directory:	应用程序目录：
 Graphics adapter:	图形适配器：
 Graphics card:	显卡：
+Drawing method:	绘制方式：
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	无法使用显卡，因此由处理器绘制窗口。更新显卡驱动程序可能会有帮助。
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector 只能在支持 DirectX 12 或 Vulkan 的显卡之间选择。
+Graphics driver:	显卡驱动程序：
+Could not be used:	无法使用：
 Integrated	集成
 Dedicated	独立
 Unknown	未知

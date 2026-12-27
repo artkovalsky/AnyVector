@@ -2804,6 +2804,11 @@ TEMP directory:	Diretório TEMP:
 Application directory:	Diretório do aplicativo:
 Graphics adapter:	Adaptador gráfico:
 Graphics card:	Placa de vídeo:
+Drawing method:	Método de desenho:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	Não foi possível usar a placa de vídeo, então o processador desenha a janela. Um driver mais novo da placa de vídeo pode ajudar.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	O AnyVector só pode escolher entre placas compatíveis com DirectX 12 ou Vulkan.
+Graphics driver:	Driver de vídeo:
+Could not be used:	Não pôde ser usado:
 Integrated	Integrada
 Dedicated	Dedicada
 Unknown	Desconhecido

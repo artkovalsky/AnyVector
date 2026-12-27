@@ -153,6 +153,16 @@ mod win {
         free
     }
 
+    /// "NVIDIA GeForce 820M (23.21.13.9135)": the graphics drivers in Windows, also of cards AnyVector can't use.
+    pub fn graphics_drivers() -> Vec<String> {
+        use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let value = |i: u32, name: &str| {
+            let key = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}");
+            crate::i18n::reg_string(HKEY_LOCAL_MACHINE, &key, name)
+        };
+        (0..16).filter_map(|i| Some(format!("{} ({})", value(i, "DriverDesc")?, value(i, "DriverVersion")?))).collect()
+    }
+
     pub fn windows_dir() -> String {
         let mut buf = [0u16; 260];
         let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
@@ -280,9 +290,17 @@ fn system() -> Rows {
     ]
 }
 
+/// The adapter that draws the window, and why the better ways to draw it didn't work (`renderer.rs`).
+fn adapter(gpu: &str) -> Rows {
+    let mut rows: Rows = vec![("Graphics adapter:".into(), if gpu.is_empty() { "Unknown".into() } else { gpu.to_string() })];
+    rows.extend(crate::renderer::failed().into_iter().map(|why| ("Could not be used:".into(), why.lines().map(str::trim).collect::<Vec<_>>().join(" "))));
+    rows
+}
+
 #[cfg(windows)]
 fn display(gpu: &str) -> Rows {
-    let mut rows: Rows = vec![("Graphics adapter:".into(), if gpu.is_empty() { "Unknown".into() } else { gpu.to_string() })];
+    let mut rows = adapter(gpu);
+    rows.extend(win::graphics_drivers().into_iter().map(|driver| ("Graphics driver:".into(), driver)));
     let mons = win::monitors();
     rows.push(("Number of displays:".into(), mons.len().to_string()));
     for (i, m) in mons.iter().enumerate() {
@@ -757,7 +775,7 @@ fn system() -> Rows {
 
 #[cfg(not(windows))]
 fn display(gpu: &str) -> Rows {
-    let mut rows: Rows = vec![("Graphics adapter:".into(), if gpu.is_empty() { "Unknown".into() } else { gpu.to_string() })];
+    let mut rows = adapter(gpu);
     let mons = unix::monitors();
     if !mons.is_empty() {
         rows.push(("Number of displays:".into(), mons.len().to_string()));
@@ -829,6 +847,11 @@ mod tests {
             if i != 2 {
                 assert!(!rows.is_empty(), "category {} is empty", super::CATEGORIES[i]);
             }
+        }
+        if cfg!(windows) {
+            let shown = super::collect(1, "Test adapter");
+            assert_eq!(shown[0].1, "Test adapter");
+            eprintln!("{:?}", shown.iter().filter(|(k, _)| k == "Graphics driver:").collect::<Vec<_>>());
         }
         let sys = super::collect(0, "");
         assert!(sys.iter().any(|(k, v)| k == "Platform:" && v.starts_with("Windows")) || !cfg!(windows));

@@ -130,7 +130,7 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     taskbar::name_process();
     let settings = settings::Settings::load();
-    let ways = renderer::ways(std::env::var(renderer::ENV).ok().as_deref(), settings.hardware_accel);
+    let ways = renderer::ways(std::env::var(renderer::ENV).ok().as_deref(), settings.hardware_accel, settings.draw_with);
     renderer::run_first(&ways, |way, failed, started| run(way, settings.graphics_card, failed, started)).unwrap_or_else(|failed| {
         i18n::init(&settings.language);
         renderer::say_no_window(&failed);
@@ -148,15 +148,16 @@ fn run(way: renderer::Way, card: settings::GraphicsCard, failed: &[String], star
         let err = renderer::restart_with_opengl();
         eprintln!("AnyVector: can't start again ({err}); trying OpenGL in this process");
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = failed;
     let mut options = native_options(splash::transparent(opengl));
     way.set_up(card, &mut options);
+    let (failed, dithering) = (failed.to_vec(), options.dithering);
     eframe::run_native(
         vector_core::APP_NAME,
         options,
         Box::new(move |cc| {
             started.store(true, std::sync::atomic::Ordering::SeqCst);
+            renderer::opened(way, &failed);
+            renderer::quicken_software(cc, dithering);
             Ok(Box::new(app::AnyVectorApp::new(cc)))
         }),
     )

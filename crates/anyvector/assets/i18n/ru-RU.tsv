@@ -2804,6 +2804,11 @@ TEMP directory:	Папка TEMP:
 Application directory:	Папка приложения:
 Graphics adapter:	Видеоадаптер:
 Graphics card:	Видеокарта:
+Drawing method:	Способ отрисовки:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	Не удалось использовать видеокарту, поэтому окно рисует процессор. Может помочь более новый драйвер видеокарты.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector может выбирать только между видеокартами с поддержкой DirectX 12 или Vulkan.
+Graphics driver:	Графический драйвер:
+Could not be used:	Не удалось использовать:
 Integrated	Встроенная
 Dedicated	Дискретная
 Unknown	Неизвестно

@@ -50,7 +50,8 @@ plan and the decisions; `docs/COVERAGE.md` tracks every item of the reference.
 - `renderer.rs`: what draws the window. It tries wgpu on the graphics card (DirectX 12, Vulkan), then eframe's OpenGL
   renderer (from OpenGL 2 on), then wgpu on the software adapter (WARP, lavapipe), and says why in a message box when
   none works. Options ▸ Global ▸ General ▸ Use hardware acceleration turned off puts the software adapter first;
-  `ANYVECTOR_RENDERER=gl` puts OpenGL first.
+  "Drawing method" there and `ANYVECTOR_RENDERER=gl` put OpenGL first. Help ▸ System Info ▸ Display says why the ways
+  before didn't work. WARP gets a shader without a sampler (`vendor/egui-wgpu`), which draws the window about 3 times as fast.
 - `tools/`:
   - `ids.rs`: tool list, flyout groups, names, icons and shortcuts.
   - `interact.rs`: pointer handling for every tool, plus snapping and text-editing keys.

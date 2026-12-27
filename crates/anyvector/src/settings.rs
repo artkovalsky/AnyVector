@@ -78,6 +78,21 @@ impl GraphicsCard {
     pub const NAMES: [&str; 3] = ["Automatic", "Integrated", "Dedicated"];
 }
 
+/// What the graphics card draws the window with (`renderer.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawWith {
+    /// DirectX 12 or Vulkan, else OpenGL.
+    #[default]
+    Automatic,
+    /// OpenGL first.
+    OpenGl,
+}
+
+impl DrawWith {
+    pub const ALL: [DrawWith; 2] = [DrawWith::Automatic, DrawWith::OpenGl];
+    pub const NAMES: [&str; 2] = ["Automatic", "OpenGL"];
+}
+
 /// Current revision of the saved settings (see `Settings::migrate`).
 pub const SETTINGS_REVISION: u32 = 2;
 
@@ -298,6 +313,8 @@ pub struct Settings {
     pub hardware_accel: bool,
     /// The graphics card that does, from the next start on.
     pub graphics_card: GraphicsCard,
+    /// What it draws with, from the next start on.
+    pub draw_with: DrawWith,
     pub print_only_current: bool,
     /// The Print dialog's last settings and printer.
     pub print: crate::printing::PrintSettings,
@@ -711,6 +728,7 @@ impl Default for Settings {
             language: String::new(),
             hardware_accel: true,
             graphics_card: GraphicsCard::Automatic,
+            draw_with: DrawWith::Automatic,
             print_only_current: false,
             print: Default::default(),
             printer: None,

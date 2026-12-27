@@ -2804,6 +2804,11 @@ TEMP directory:	TEMP ディレクトリ:
 Application directory:	アプリケーション ディレクトリ:
 Graphics adapter:	グラフィック アダプタ:
 Graphics card:	グラフィック カード:
+Drawing method:	描画方式:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	グラフィック カードを使用できなかったため、プロセッサがウィンドウを描画しています。グラフィック カードの新しいドライバーで改善する場合があります。
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector が選択できるのは、DirectX 12 または Vulkan に対応したカードだけです。
+Graphics driver:	グラフィック ドライバー:
+Could not be used:	使用できませんでした:
 Integrated	内蔵
 Dedicated	専用
 Unknown	不明

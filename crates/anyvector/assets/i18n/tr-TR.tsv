@@ -2804,6 +2804,11 @@ TEMP directory:	TEMP dizini:
 Application directory:	Uygulama dizini:
 Graphics adapter:	Grafik bağdaştırıcısı:
 Graphics card:	Ekran kartı:
+Drawing method:	Çizim yöntemi:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	Ekran kartı kullanılamadı, bu yüzden pencereyi işlemci çiziyor. Ekran kartı için daha yeni bir sürücü yardımcı olabilir.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector yalnızca DirectX 12 veya Vulkan destekleyen kartlar arasında seçim yapabilir.
+Graphics driver:	Grafik sürücüsü:
+Could not be used:	Kullanılamadı:
 Integrated	Tümleşik
 Dedicated	Harici
 Unknown	Bilinmiyor

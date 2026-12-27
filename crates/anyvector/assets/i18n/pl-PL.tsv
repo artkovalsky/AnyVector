@@ -2804,6 +2804,11 @@ TEMP directory:	Katalog TEMP:
 Application directory:	Katalog aplikacji:
 Graphics adapter:	Karta graficzna:
 Graphics card:	Wybór karty graficznej:
+Drawing method:	Metoda rysowania:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	Nie można było użyć karty graficznej, więc okno rysuje procesor. Pomóc może nowszy sterownik karty graficznej.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector może wybierać tylko między kartami obsługującymi DirectX 12 lub Vulkan.
+Graphics driver:	Sterownik graficzny:
+Could not be used:	Nie można było użyć:
 Integrated	Zintegrowana
 Dedicated	Dedykowana
 Unknown	Nieznany
