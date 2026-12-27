@@ -16,7 +16,7 @@ exclude = ["vendor"]
 # that get a release. The program (crates/vector-core/build.rs), the Windows setup, the Linux packages,
 # the CI's check of release tags (v<version>-<system>) and the README's list read them from here.
 [workspace.metadata.versions]
-windows = "0.8.1"
+windows = "0.8.2"
 linux = "0.2.1"
 
 [workspace.package]

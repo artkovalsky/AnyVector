@@ -30,7 +30,7 @@
 <!-- versions: cargo run -p xtask -- versions -->
 | System | Latest version | Download |
 | --- | --- | --- |
-| **Windows** | [0.8.1](https://github.com/toim22/AnyVector/releases/tag/v0.8.1-windows) | [Setup](https://github.com/toim22/AnyVector/releases/download/v0.8.1-windows/AnyVector-0.8.1-windows-x64-setup.exe) |
+| **Windows** | [0.8.2](https://github.com/toim22/AnyVector/releases/tag/v0.8.2-windows) | [Setup](https://github.com/toim22/AnyVector/releases/download/v0.8.2-windows/AnyVector-0.8.2-windows-x64-setup.exe) |
 | **Linux (beta)** | [0.2.1](https://github.com/toim22/AnyVector/releases/tag/v0.2.1-linux) | [AppImage](https://github.com/toim22/AnyVector/releases/download/v0.2.1-linux/AnyVector-0.2.1-linux-x86_64.AppImage) · [.deb](https://github.com/toim22/AnyVector/releases/download/v0.2.1-linux/AnyVector-0.2.1-linux-amd64.deb) |
 <!-- /versions -->
 

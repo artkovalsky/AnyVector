@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 /// The release notes of this version on this system (also shown by Help ▸ Updates).
 #[cfg(windows)]
-const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.8.1-windows.md");
+const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.8.2-windows.md");
 #[cfg(not(windows))]
 const RELEASE_NOTES: &str = include_str!("../../../docs/RELEASE-NOTES-0.2.1-linux.md");
 
