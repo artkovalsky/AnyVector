@@ -163,7 +163,10 @@ pub fn drawing_window(app: &mut AnyVectorApp, ui: &mut Ui) {
                     d.origin.x += (dv.x * d.zoom) as f32;
                     d.origin.y += (dv.y * d.zoom) as f32;
                     d.cache.key = 0;
-                    d.after_change();
+                    let nl = d.doc.pages[d.active_loc().0].layers.len();
+                    if d.layer >= nl {
+                        d.layer = nl.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -277,25 +280,24 @@ fn finish_label(d: &crate::docview::DocView) -> Option<&'static str> {
     (d.symbol_edit.is_some() || d.editing_powerclip().is_some()).then_some("✓  Finish")
 }
 
-/// Re-render the page into the cached texture when anything that affects it changed. While a
-/// gesture moves the view of a heavy drawing, its picture comes later (see `picture`).
-fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: Rect) {
-    // the font pointed at in a font list (#187)
-    tools::font_preview::update(app, ctx, ai);
-    let ppp = ctx.pixels_per_point();
-    let pw = (canvas.width() * ppp).round().max(1.0) as u32;
-    let ph = (canvas.height() * ppp).round().max(1.0) as u32;
-    let gamut = crate::dockers::gamut_overlay(app);
-    let settings = &app.settings;
-    let ts = &mut app.ts;
-    let d = &mut app.docs[ai];
+/// Computes `(scene, look, content, key)` cache hashes for `page` of `d`.
+#[allow(clippy::too_many_arguments)]
+fn page_keys(
+    d: &crate::docview::DocView,
+    settings: &crate::settings::Settings,
+    ts: &tools::ToolState,
+    pw: u32,
+    ph: u32,
+    ppp: f32,
+    gamut: Option<[u8; 4]>,
+    page: usize,
+) -> (u64, u64, u64, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     d.uid.hash(&mut h);
-    d.history.revision.hash(&mut h);
     (pw, ph).hash(&mut h);
     ppp.to_bits().hash(&mut h);
     (d.view_mode as u8).hash(&mut h);
-    d.page.hash(&mut h);
+    page.hash(&mut h);
     d.focus.hash(&mut h);
     settings.desktop_color.hash(&mut h);
     settings.inactive_visibility.to_bits().hash(&mut h);
@@ -308,22 +310,29 @@ fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: 
     // the fonts of a drawing opened meanwhile may show in this one too
     vector_core::text::fonts_version().hash(&mut h);
     ts.font_preview.key(d.uid).hash(&mut h);
+    let look = h.finish();
+    d.history.revision.hash(&mut h);
     let content = h.finish();
     d.zoom.to_bits().hash(&mut h);
     d.origin.x.to_bits().hash(&mut h);
     d.origin.y.to_bits().hash(&mut h);
     let key = h.finish() | 1;
-    picture::take_finished(ctx, d, content);
-    if d.cache.key == key && d.cache.tex.is_some() {
-        return;
-    }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (d.uid, pw, ph, ppp.to_bits(), d.view_mode as u8, d.page).hash(&mut h);
-    let scene = h.finish();
-    // Options ▸ Display ▸ Manual refresh: the last picture stays until Window ▸ Refresh Window
-    if settings.manual_refresh && !d.cache.refresh && d.cache.made.is_some_and(|m| m.scene == scene) {
-        return;
-    }
+    let mut sh = std::collections::hash_map::DefaultHasher::new();
+    (d.uid, pw, ph, ppp.to_bits(), d.view_mode as u8, page).hash(&mut sh);
+    let scene = sh.finish();
+    (scene, look, content, key)
+}
+
+/// Builds `picture::Params` for rendering `page` of `d`.
+fn page_params(
+    d: &crate::docview::DocView,
+    settings: &crate::settings::Settings,
+    pw: u32,
+    ph: u32,
+    ppp: f32,
+    gamut: Option<[u8; 4]>,
+    page: usize,
+) -> picture::Params {
     let view = Affine::scale(ppp as f64) * d.view();
     let dc = settings.desktop_color;
     let opts = vector_render::RenderOptions {
@@ -352,29 +361,221 @@ fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: 
         on_screen: true,
     };
     let proof = (settings.proof_colors || gamut.is_some()).then(|| picture::Proof { lut: crate::dockers::proof_lut(settings, &d.doc.settings.color), colors: settings.proof_colors, gamut });
-    let mut p = picture::Params { page: d.page, mode: d.view_mode, size: (pw, ph), view, scale: d.zoom * ppp as f64, opts, proof };
+    picture::Params { page, mode: d.view_mode, size: (pw, ph), view, scale: d.zoom * ppp as f64, opts, proof }
+}
+
+/// Minimum pause after a page turn before prefetching the next neighbor page, so rapid page
+/// flipping keeps all CPU cores free for the page actually being shown.
+const PREFETCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Schedules background prefetching of the next/previous neighboring page when idle, deferring
+/// during rapid consecutive page flips.
+#[allow(clippy::too_many_arguments)]
+fn maybe_prefetch_neighbor(
+    ctx: &egui::Context,
+    d: &mut crate::docview::DocView,
+    settings: &crate::settings::Settings,
+    ts: &tools::ToolState,
+    pw: u32,
+    ph: u32,
+    ppp: f32,
+    gamut: Option<[u8; 4]>,
+    itself: bool,
+) {
+    let n = d.doc.pages.len();
+    if n <= 1 || !itself || !settings.interruptible_refresh || d.doc.settings.multipage_view || d.cache.job.is_some() || d.cache.neighbor_job.is_some() {
+        return;
+    }
+    if d.cache.prefetch_deferred {
+        if let Some(t) = d.cache.last_page_turn {
+            let elapsed = t.elapsed();
+            if elapsed < PREFETCH_SETTLE {
+                ctx.request_repaint_after(PREFETCH_SETTLE - elapsed);
+                return;
+            }
+        }
+        d.cache.prefetch_deferred = false;
+    }
+    let forward = d.page >= d.cache.last_page;
+    let next = (d.page + 1 < n).then_some(d.page + 1);
+    let prev = d.page.checked_sub(1);
+    let order = if forward { [next, prev] } else { [prev, next] };
+    for target in order.into_iter().flatten() {
+        let (scene, look, content, key) = page_keys(d, settings, ts, pw, ph, ppp, gamut, target);
+        if d.cache.neighbor_ready.iter().any(|r| r.key == key) {
+            continue;
+        }
+        let state = match &d.cache.state {
+            Some((rev, s)) if *rev == d.history.revision => s.clone(),
+            _ => {
+                let s = d.history.share(&d.doc);
+                d.cache.state = Some((d.history.revision, s.clone()));
+                s
+            }
+        };
+        let made = picture::Made { scene, content, look, view: (d.zoom, d.origin), cost: std::time::Duration::ZERO };
+        let p = page_params(d, settings, pw, ph, ppp, gamut, target);
+        picture::prefetch_neighbor(&ts.renderer, d, target, key, made, p, state);
+        break;
+    }
+}
+
+/// Re-render the page into the cached texture when anything that affects it changed. While a
+/// gesture moves the view of a heavy drawing, or a large edit redraws the whole window, its picture
+/// comes later (see `picture`).
+fn render_cache(app: &mut AnyVectorApp, ctx: &egui::Context, ai: usize, canvas: Rect) {
+    // the font pointed at in a font list (#187)
+    tools::font_preview::update(app, ctx, ai);
+    let ppp = ctx.pixels_per_point();
+    let pw = (canvas.width() * ppp).round().max(1.0) as u32;
+    let ph = (canvas.height() * ppp).round().max(1.0) as u32;
+    let gamut = crate::dockers::gamut_overlay(app);
+    let settings = &app.settings;
+    let ts = &mut app.ts;
+    let d = &mut app.docs[ai];
+    let (scene, look, content, key) = page_keys(d, settings, ts, pw, ph, ppp, gamut, d.page);
+    let cur_view = (d.zoom, d.origin);
     // the picture shows the document itself, not a copy with something not yet done to it
     let itself = ts.ime.preview_for(d.uid).is_none() && ts.font_preview.doc(d.uid).is_none();
-    let made = picture::Made { scene, content, view: (d.zoom, d.origin), cost: std::time::Duration::ZERO };
+    let canceled_shared = picture::take_finished(ctx, d, scene, look, content, cur_view);
+    picture::take_neighbor(d);
+    if d.cache.key == 0 {
+        // the document may have changed without a new revision
+        d.cache.selected.take();
+        d.cache.pending_drop = None;
+        d.cache.edit_since = None;
+        d.cache.prefetch_deferred = false;
+        picture::clear_neighbors(d);
+    }
+    if d.cache.pending_drop.as_ref().is_some_and(|pd| pd.after_rev != d.history.revision) {
+        d.cache.pending_drop = None;
+    }
+    if d.cache.key == key && d.cache.tex.is_some() {
+        d.cache.pending_drop = None;
+        d.cache.edit_since = None;
+        d.cache.last_page = d.page;
+        maybe_prefetch_neighbor(ctx, d, settings, ts, pw, ph, ppp, gamut, itself);
+        return;
+    }
+    // Options ▸ Display ▸ Manual refresh: the last picture stays until Window ▸ Refresh Window
+    if settings.manual_refresh && !d.cache.refresh && d.cache.made.is_some_and(|m| m.scene == scene) {
+        return;
+    }
+    // An edit job for the same scene, look and view is still running: let it finish and advance
+    // the screen before starting a job for the latest revision.
+    if itself && settings.interruptible_refresh && picture::is_edit_pending(d) {
+        return;
+    }
+    let turned_page = d.page != d.cache.last_page;
+    // A neighboring page already pre-drawn in the background: show it at once.
+    if d.cache.key != 0 && itself && picture::take_ready_page(ctx, d, key) {
+        if turned_page {
+            d.cache.last_page_turn = Some(std::time::Instant::now());
+            d.cache.prefetch_deferred = true;
+            d.cache.last_page = d.page;
+        }
+        maybe_prefetch_neighbor(ctx, d, settings, ts, pw, ph, ppp, gamut, itself);
+        return;
+    }
+    let mut p = page_params(d, settings, pw, ph, ppp, gamut, d.page);
+    let made = picture::Made { scene, content, look, view: cur_view, cost: std::time::Duration::ZERO };
     // Options ▸ Display ▸ Interruptible refresh turned off: the window waits for its picture
-    if settings.interruptible_refresh && itself && picture::may_wait(d, content) && picture::draw_later(&ts.renderer, ctx, d, key, made, p.clone()) {
+    if settings.interruptible_refresh && itself && picture::may_wait(d, content) && picture::draw_later(&ts.renderer, ctx, d, key, made, p.clone(), false, None) {
         return;
     }
     let started = std::time::Instant::now();
     // the drawing is as it was, only seen from elsewhere: keep what is found out about it
-    if d.cache.key != 0 && itself && d.cache.made.is_some_and(|m| m.content == content) {
-        p.opts.known = Some(d.cache.known.get_or_insert_with(|| picture::known(&d.doc, d.page)).clone());
-    } else {
-        d.cache.known = None;
+    let same = d.cache.key != 0 && itself && d.cache.made.is_some_and(|m| m.content == content);
+    // the document itself has not changed (only view or page): avoid rescanning all pages in `share`
+    let same_doc = d.cache.key != 0 && itself && d.cache.state.as_ref().is_some_and(|(rev, _)| *rev == d.history.revision);
+    if !same_doc || d.cache.made.is_some_and(|m| m.view != made.view) {
+        picture::clear_neighbors(d);
+    }
+    let known = if same { None } else { d.cache.known.take() };
+    // an edit seen from where the last picture was: only what changed is drawn
+    let mut parts_to_draw = None;
+    let mut new_state: Option<vector_core::shared::SharedDoc> = None;
+    let mut next_known: Option<std::sync::Arc<vector_render::known::Known>> = None;
+    if !itself {
+        d.cache.state = None;
+    } else if !same_doc {
+        let now = match canceled_shared {
+            Some((rev, s)) if rev == d.history.revision && d.cache.key != 0 => s,
+            _ => d.history.share(&d.doc),
+        };
+        let mut small_edit = false;
+        let last = d.cache.made.filter(|m| d.cache.key != 0 && m.scene == scene && m.look == look && m.view == made.view);
+        if let (Some((_, was)), Some(last)) = (d.cache.state.as_ref(), last.filter(|_| d.cache.tex.is_some())) {
+            if let Some(changes) = was.changes(&now, 1000) {
+                // Single leaf-object edit (at most before+after of one simple object): keep
+                // synchronous even when a full-window effect (like a lens) prevents partial draw.
+                small_edit = changes.len() <= 2
+                    && changes.iter().all(|o| !matches!(o.kind, vector_core::object::ObjKind::Group(_) | vector_core::object::ObjKind::PowerClip { .. } | vector_core::object::ObjKind::Blend(_)));
+                let k = known.map(|k| picture::still_known(&k, &d.doc, d.page, &changes)).unwrap_or_else(|| picture::known(&d.doc, d.page));
+                p.opts.known = Some(k.clone());
+                next_known = Some(k);
+                parts_to_draw = picture::changed_parts(&changes, &d.doc, &p).map(|list| (list, last.cost));
+            }
+        }
+        // A large edit (either full-window or many/large dirty parts) on a heavy drawing: finish on
+        // a worker thread instead of freezing the UI frame. Small edits stay synchronous.
+        let defer_edit = settings.interruptible_refresh
+            && !small_edit
+            && match &parts_to_draw {
+                None => picture::may_wait_edit(d, scene, look, made.view),
+                Some((parts, _)) => picture::may_wait_edit_parts(d, scene, look, made.view, parts, (pw, ph)),
+            };
+        if defer_edit && picture::draw_later(&ts.renderer, ctx, d, key, made, p.clone(), true, Some(now.clone())) {
+            return;
+        }
+        new_state = Some(now);
+    }
+    if itself {
+        if let Some(k) = next_known {
+            d.cache.known = Some(k);
+        } else if p.opts.known.is_none() {
+            p.opts.known = Some(d.cache.known.get_or_insert_with(|| picture::known(&d.doc, d.page)).clone());
+        }
+    }
+    if let Some(now) = new_state {
+        d.cache.state = Some((d.history.revision, now));
     }
     // an input method composing (#147): the drawing shows the text as it will be once committed;
     // a font pointed at in a list (#187): as it will be with that font
     let doc = ts.ime.preview_for(d.uid).map(|p| &p.doc).or_else(|| ts.font_preview.doc(d.uid)).unwrap_or(&d.doc);
-    let Some(pm) = picture::draw(&mut ts.renderer, doc, &p) else { return };
-    let img = picture::image_of(&pm);
-    picture::show(ctx, d, img, key, picture::Made { cost: started.elapsed(), ..made });
+    if let Some((parts, cost)) = parts_to_draw {
+        if !parts.is_empty() {
+            let Some(imgs) = picture::images(&ts.renderer, doc, &p, &parts, picture::threads(0)) else {
+                // the texture is of the state before
+                (d.cache.key, d.cache.state) = (0, None);
+                return;
+            };
+            if let Some(t) = &mut d.cache.tex {
+                for (part, img) in imgs {
+                    t.set_partial([part[0] as usize, part[1] as usize], img, egui::TextureOptions::NEAREST);
+                }
+            }
+        }
+        // (a gesture draws all of it: that takes at least as long as this part did)
+        (d.cache.key, d.cache.made) = (key, Some(picture::Made { cost: cost.max(started.elapsed()), ..made }));
+    } else {
+        let Some(img) = picture::image(&ts.renderer, doc, &p, picture::whole(&p), picture::threads(0)) else {
+            d.cache.state = None;
+            return;
+        };
+        let cost = started.elapsed();
+        picture::show(ctx, d, img, key, picture::Made { cost, ..made });
+        // the frame waited for it
+        d.cache.shown = Some((ctx.cumulative_frame_nr(), cost));
+    }
     ts.font_preview.drawn(d.uid, started.elapsed());
-    (d.cache.moved, d.cache.job, d.cache.copy, d.cache.refresh) = (None, None, None, false);
+    (d.cache.moved, d.cache.job, d.cache.copy, d.cache.refresh, d.cache.pending_drop, d.cache.edit_since) = (None, None, None, false, None, None);
+    // Defer neighbor prefetch until the window has settled on this page/state for PREFETCH_SETTLE,
+    // so rapid page turns or edits never compete with background prefetch threads on 2-core CPUs.
+    d.cache.last_page_turn = Some(std::time::Instant::now());
+    d.cache.prefetch_deferred = true;
+    d.cache.last_page = d.page;
+    maybe_prefetch_neighbor(ctx, d, settings, ts, pw, ph, ppp, gamut, itself);
 }
 
 /// View ▸ Proof Colors: the colors as the proofing environment shows them (`lut`, see
@@ -919,8 +1120,10 @@ fn page_navigator(app: &mut AnyVectorApp, ui: &mut Ui, rect: Rect) {
                 d.selection.clear();
                 d.node_sel.clear();
                 d.text_edit = None;
-                d.cache.key = 0;
-                d.after_change();
+                let nl = d.doc.pages[d.active_loc().0].layers.len();
+                if d.layer >= nl {
+                    d.layer = nl.saturating_sub(1);
+                }
             }
         }
         app.ts.cancel();

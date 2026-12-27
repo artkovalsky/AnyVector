@@ -47,6 +47,32 @@ pub struct RenderCache {
     pub copy: Option<crate::picture::Copy>,
     /// What is known of the objects of the document while only the view changes.
     pub known: Option<std::sync::Arc<vector_render::known::Known>>,
+    /// The state of the document (and its revision) that the picture shows: only what an edit
+    /// changed is drawn again.
+    pub state: Option<(u64, vector_core::shared::SharedDoc)>,
+    /// A transform drag that was just dropped while its updated picture is being drawn on a
+    /// worker thread: keeps showing the drag outlines at the new place until the picture arrives.
+    pub pending_drop: Option<crate::picture::PendingDrop>,
+    /// When the window first fell behind an asynchronous edit (for delayed ghosting without
+    /// flickering across consecutive edits). Cleared only once the final picture is shown.
+    pub edit_since: Option<std::time::Instant>,
+    /// Background prefetch of neighboring pages for instant page switching (#200).
+    pub neighbor_job: Option<crate::picture::PageJob>,
+    pub neighbor_ready: Vec<crate::picture::ReadyPage>,
+    /// The page last drawn, to predict the direction of page turns.
+    pub last_page: usize,
+    /// When the user last switched pages, to avoid spawning prefetch work while flipping rapidly.
+    pub last_page_turn: Option<std::time::Instant>,
+    /// A neighbor prefetch was deferred during rapid page flipping and should start once settled.
+    pub prefetch_deferred: bool,
+    /// The bounds of a large selection, with a hash of it and of the state of the document (see
+    /// `DocView::shown_selection_bounds`).
+    pub selected: std::cell::RefCell<Option<(u64, Option<Rect>)>>,
+    /// The number of the frame that got a new picture, and how long it waited for that to be drawn.
+    pub shown: Option<(u64, std::time::Duration)>,
+    /// What such a frame takes besides drawing: the interface, and sending the picture to the
+    /// graphics card.
+    pub rest: Option<std::time::Duration>,
     /// Tests hold the worker threads with it.
     #[cfg(test)]
     pub hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -531,6 +557,26 @@ impl DocView {
         self.doc.selection_bounds(&self.selection)
     }
 
+    /// [`Self::selection_bounds`] for what the window shows in every frame (the property bar, the status
+    /// bar, the handles). Of a large selection they are kept while the document and its picture stay
+    /// as they are: finding the bounds of thousands of objects took most of a frame (#200).
+    pub fn shown_selection_bounds(&self) -> Option<Rect> {
+        if self.selection.len() < 100 || self.cache.key == 0 {
+            return self.selection_bounds();
+        }
+        let of = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (self.history.revision, &self.selection).hash(&mut h);
+            h.finish()
+        };
+        let mut kept = self.cache.selected.borrow_mut();
+        match *kept {
+            Some((was, bounds)) if was == of => bounds,
+            _ => kept.insert((of, self.selection_bounds())).1,
+        }
+    }
+
     /// The PowerClip whose contents are being edited (Edit PowerClip, Ctrl+click or a
     /// double-click on it): the one object in focus when it is a PowerClip, outside Edit Master
     /// and rollover editing (which use the focus for their own objects).
@@ -669,6 +715,45 @@ impl DocView {
 mod tests {
     use super::*;
     use vector_core::object::{CornerType, DropShadow, ObjKind, Object, RectShape};
+
+    /// The bounds shown of a large selection follow every change of it and of the drawing.
+    #[test]
+    fn the_bounds_shown_are_those_of_the_selection() {
+        let (mut d, _) = one_rect();
+        let rect = d.doc.pages[0].layers[0].objects[0].clone();
+        let more: Vec<_> = (0..200)
+            .map(|k| {
+                let mut o = rect.clone();
+                o.id = d.doc.new_id();
+                o.apply_transform(Affine::translate((k as f64, 0.0)));
+                o
+            })
+            .collect();
+        d.add_objects("add", more);
+        // (the window has a picture)
+        d.cache.key = 1;
+        let ids = d.selection.clone();
+        let same = |d: &DocView| {
+            assert_eq!(d.shown_selection_bounds(), d.selection_bounds());
+            assert_eq!(d.shown_selection_bounds(), d.selection_bounds(), "kept");
+            d.shown_selection_bounds()
+        };
+        let first = same(&d);
+        d.modify("move", |doc, _| doc.transform_objects(&ids, Affine::translate((5.0, 5.0))));
+        d.cache.key = 2;
+        let moved = same(&d);
+        assert_ne!(first, moved);
+        d.selection.truncate(150);
+        assert_ne!(same(&d), moved);
+        d.undo();
+        assert_eq!(same(&d), first);
+        // changed without a step of its own: a new picture is asked for
+        d.doc.transform_objects(&ids, Affine::translate((9.0, 0.0)));
+        d.cache.key = 0;
+        assert_ne!(same(&d), first);
+        d.selection.clear();
+        assert_eq!(same(&d), None);
+    }
 
     /// A document with one 200 x 100 rectangle at (100, 100), selected.
     fn one_rect() -> (DocView, ObjId) {

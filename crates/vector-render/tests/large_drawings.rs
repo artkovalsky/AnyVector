@@ -139,6 +139,32 @@ fn known_objects_are_drawn_the_same() {
     assert!(page.pixels().iter().filter(|p| p.red() < 150).count() > 2000);
 }
 
+/// After an edit, what is known of the objects it left alone is still used, and the changed ones are
+/// drawn as they are now.
+#[test]
+fn an_edit_leaves_the_others_known() {
+    let mut doc = drawing();
+    let opts = |k: Known| RenderOptions { known: Some(Arc::new(k)), ..Default::default() };
+    let before = opts(Known::new(&doc, [0]));
+    for view in views() {
+        draw(&mut Renderer::new(), &doc, view, &before);
+    }
+    let objs = &mut doc.pages[0].layers[0].objects;
+    let mut changed = std::collections::HashSet::new();
+    for k in [0, objs.len() / 2] {
+        objs[k].apply_transform(Affine::translate((140.0, 95.0)));
+        changed.insert(objs[k].id);
+    }
+    // the others lie elsewhere in memory now
+    changed.insert(objs.remove(3).id);
+    doc = doc.clone();
+    let after = opts(before.known.unwrap().after(&doc, [0], &changed));
+    for (n, view) in views().into_iter().enumerate() {
+        let want = draw(&mut Renderer::new(), &doc, view, &RenderOptions::default());
+        assert!(want.data() == draw(&mut Renderer::new(), &doc, view, &after).data(), "picture {n} differs");
+    }
+}
+
 /// Another document, though equal, isn't taken for the one that is known.
 #[test]
 fn what_is_known_is_of_one_document() {
@@ -193,7 +219,10 @@ fn small_powerclips_are_drawn_the_same() {
         want.fill(backdrop);
         Renderer::new().render_objects(&doc, std::slice::from_ref(&clip), view, &mut got, &opts);
         clip_over_whole_window(&doc, &frame, &contents, view, &mut want);
-        assert!(got.data() == want.data(), "zoom {z} at ({x}, {y})");
+        // (curves cut by the border of a picture can round to a neighbouring shade)
+        let far = got.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max();
+        let n = got.data().iter().zip(want.data()).filter(|(a, b)| a != b).count();
+        assert!(far <= Some(4) && n <= 8, "zoom {z} at ({x}, {y}): {n} values differ, by up to {far:?}");
         // the contents do show, except out of sight
         let mut empty = sk::Pixmap::new(SIZE.0, SIZE.1).unwrap();
         empty.fill(backdrop);

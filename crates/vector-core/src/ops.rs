@@ -8,6 +8,25 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 
 /// Where the given objects live: (page, layer, index), only top-level ones.
 fn locs(doc: &Document, ids: &[ObjId]) -> Vec<(usize, usize, usize, ObjId)> {
+    if ids.len() > 8 {
+        let mut want: std::collections::HashSet<ObjId> = ids.iter().copied().collect();
+        if want.len() == ids.len() {
+            let mut v = Vec::with_capacity(want.len());
+            for (p, pg) in doc.pages.iter().enumerate() {
+                for (l, layer) in pg.layers.iter().enumerate() {
+                    for (i, o) in layer.objects.iter().enumerate() {
+                        if want.remove(&o.id) {
+                            v.push((p, l, i, o.id));
+                            if want.is_empty() {
+                                return v;
+                            }
+                        }
+                    }
+                }
+            }
+            return v;
+        }
+    }
     let mut v: Vec<(usize, usize, usize, ObjId)> = ids.iter().filter_map(|id| doc.locate(*id).map(|(p, l, i)| (p, l, i, *id))).collect();
     v.sort();
     v
@@ -961,15 +980,49 @@ pub fn fit_objects_to_path(doc: &mut Document, ids: &[ObjId], path_id: ObjId, o:
 /// Duplicate objects with an offset; returns new ids (placed above originals).
 pub fn duplicate(doc: &mut Document, ids: &[ObjId], offset: Vec2) -> Vec<ObjId> {
     let ids = doc.outermost(ids);
-    let nested: Vec<ObjId> = ids.iter().copied().filter(|id| doc.locate(*id).is_none()).collect();
-    let mut out = vec![];
-    for (p, l, _, id) in locs(doc, &ids) {
-        let Some(mut o) = doc.find(id).cloned() else { continue };
+    if ids.is_empty() {
+        return vec![];
+    }
+    let mut rem: std::collections::HashSet<ObjId> = ids.iter().copied().collect();
+    let has_dups = rem.len() < ids.len();
+    let mut top: Vec<(usize, usize, usize)> = Vec::new();
+    let mut counts: Vec<(usize, usize, usize)> = Vec::new();
+    'scan: for (p, pg) in doc.pages.iter().enumerate() {
+        for (l, layer) in pg.layers.iter().enumerate() {
+            let before = top.len();
+            for (i, o) in layer.objects.iter().enumerate() {
+                if rem.remove(&o.id) {
+                    let n = if has_dups { ids.iter().filter(|&&x| x == o.id).count() } else { 1 };
+                    for _ in 0..n {
+                        top.push((p, l, i));
+                    }
+                    if rem.is_empty() {
+                        let added = top.len() - before;
+                        if added > 0 {
+                            counts.push((p, l, added));
+                        }
+                        break 'scan;
+                    }
+                }
+            }
+            let added = top.len() - before;
+            if added > 0 {
+                counts.push((p, l, added));
+            }
+        }
+    }
+    let nested: Vec<ObjId> = if rem.is_empty() { vec![] } else { ids.iter().copied().filter(|id| rem.contains(id)).collect() };
+    for (p, l, count) in counts {
+        doc.pages[p].layers[l].objects.reserve(count);
+    }
+    let mut out = Vec::with_capacity(top.len() + nested.len());
+    let tr = Affine::translate(offset);
+    for (p, l, i) in top {
+        let mut o = doc.pages[p].layers[l].objects[i].clone();
         doc.reassign_ids(&mut o);
-        o.apply_transform(Affine::translate(offset));
+        o.apply_transform(tr);
         let nid = o.id;
-        let layer = &mut doc.pages[p].layers[l];
-        layer.objects.push(o);
+        doc.pages[p].layers[l].objects.push(o);
         out.push(nid);
     }
     // an object inside a group or a PowerClip (picked with Ctrl+click or Alt+click, #151): the
@@ -978,7 +1031,7 @@ pub fn duplicate(doc: &mut Document, ids: &[ObjId], offset: Vec2) -> Vec<ObjId> 
     for id in nested {
         let Some(mut o) = doc.find(id).cloned() else { continue };
         doc.reassign_ids(&mut o);
-        o.apply_transform(Affine::translate(offset));
+        o.apply_transform(tr);
         let nid = o.id;
         if let Err(o) = doc.insert_above(id, o) {
             let Some(top) = doc.top_level_of(id) else { continue };

@@ -94,14 +94,13 @@ fn draw(app: &mut AnyVectorApp, painter: &Painter) {
     crate::powerclip::draw_overlay(painter, d);
     crate::blendpath::draw_overlay(painter, d, ts.pick_target, tool == ToolId::Pick && !(matches!(ts.drag, Drag::Transform { .. }) && ts.moved));
 
+    let pending_drop = d.cache.pending_drop.as_ref().filter(|pd| pd.after_rev == d.history.revision && crate::picture::is_edit_pending(d));
     // Options ▸ Display ▸ Highlight outline for selected objects
-    if s.highlight_selected && tool != ToolId::Shape {
-        for o in d.doc.find_all(&d.selection) {
-            stroke_bez(painter, d, &o.world_path(), Stroke::new(1.0, theme::SELECTION));
-        }
+    if s.highlight_selected && tool != ToolId::Shape && !d.selection.is_empty() && pending_drop.is_none() {
+        super::outlines::draw_selected(painter, d, &d.selection, theme::SELECTION);
     }
 
-    let dragging_xform = matches!(ts.drag, Drag::Transform { .. });
+    let dragging_xform = matches!(ts.drag, Drag::Transform { .. }) || pending_drop.is_some();
     match tool {
         ToolId::Shape => draw_nodes(painter, d, s),
         ToolId::Text if d.text_edit.is_some() => {}
@@ -309,6 +308,12 @@ fn spell_errors(t: &vector_core::text::TextObj) -> std::rc::Rc<Vec<crate::spell:
     })
 }
 
+/// Whether `t` was checked already and has no spelling errors.
+fn spelled_right(t: &vector_core::text::TextObj) -> bool {
+    let lang = crate::spell::lang_of(&t.format.lang);
+    SPELL_ERRORS.with(|c| c.borrow_mut().get_mut(lang).and_then(|c| c.get(t.content.as_str()).map(|e| e.is_empty())).unwrap_or(false))
+}
+
 /// Text frames (Text ▸ Show Text Frames; red when text does not fit), the links between linked frames,
 /// non-printing characters (Text ▸ Show Non-Printing Characters) and words the spell checker does not
 /// know (Options ▸ Text ▸ Spelling ▸ Perform automatic spell checking).
@@ -332,6 +337,12 @@ fn draw_text_frames(painter: &Painter, d: &DocView, s: &Settings) {
     let sel: std::collections::HashSet<vector_core::ObjId> = if texts.is_empty() { Default::default() } else { d.selection.iter().copied().collect() };
     for (id, xf, place, t) in &texts {
         let selected = sel.contains(id) || editing == Some(*id);
+        // most texts have nothing to show: seen without their layouts, which took an eighth of
+        // each frame of a large drawing (#200)
+        let frame = s.show_text_frames && matches!(t.kind, TextKind::Paragraph { .. });
+        if !selected && !frame && !s.show_nonprinting && (!s.spell_check || !s.spell_errors_all || spelled_right(t)) {
+            continue;
+        }
         let m = sa * *xf;
         let scale = m.determinant().abs().sqrt() as f32;
         let to = |p: Point| d.to_screen(place.apply(p));
@@ -470,7 +481,7 @@ fn draw_text_frames(painter: &Painter, d: &DocView, s: &Settings) {
 }
 
 fn draw_selection(painter: &Painter, d: &DocView, rotate: bool) {
-    let Some(bb) = d.selection_bounds() else { return };
+    let Some(bb) = d.shown_selection_bounds() else { return };
     draw_selection_around(painter, d, bb, rotate);
 }
 
@@ -869,6 +880,22 @@ fn draw_mark(painter: &Painter, d: &DocView, mark: u8, pts: &[Point], color: vec
 
 fn draw_drag_preview(painter: &Painter, d: &DocView, ts: &ToolState, s: &Settings, tool: ToolId) {
     let cur = ts.cur;
+    let pending_drop = d.cache.pending_drop.as_ref().filter(|pd| pd.after_rev == d.history.revision && crate::picture::is_edit_pending(d));
+    if d.selection.is_empty() && !matches!(ts.drag, Drag::Transform { .. }) && pending_drop.is_none() {
+        super::outlines::forget(painter.ctx());
+    }
+    if matches!(ts.drag, Drag::None) {
+        if let Some(pd) = pending_drop {
+            // Keep showing the dropped drag's outlines at the new place until the worker thread
+            // finishes drawing the updated picture (#200).
+            if !super::outlines::draw_cached(painter, d, pd.before_rev, &pd.ids, pd.affine, PREVIEW) {
+                super::outlines::draw_selected(painter, d, &d.selection, PREVIEW);
+            }
+            let nb = pd.affine * pd.bb.to_path(0.1);
+            dashed_bez(painter, d, &nb, Color32::from_gray(200));
+            return;
+        }
+    }
     match &ts.drag {
         Drag::Markup { points } => {
             let m = ts.markup.unwrap_or(1);
@@ -893,19 +920,18 @@ fn draw_drag_preview(painter: &Painter, d: &DocView, ts: &ToolState, s: &Setting
                 let a = xform_affine(*kind, *start, cur, *bb, *center, ts.mods, s.constrain_angle);
                 // a control of a blend dragged: the blend follows it (#149)
                 crate::blendpath::draw_drag_preview(painter, d, ids, a, PREVIEW.gamma_multiply(0.5));
-                for id in ids {
-                    if let Some(o) = d.doc.find(*id) {
-                        let mut bp = o.world_path();
+                let contours = super::outlines::draw(painter, d, ids, a, PREVIEW);
+                if !contours.is_empty() {
+                    for o in d.doc.find_all(&contours) {
+                        // stretched, the object fills what its contour leaves of the frame
+                        let mut t = o.clone();
+                        t.apply_transform(a);
+                        let mut bp = t.world_path();
                         if bp.elements().is_empty() {
-                            bp = d.doc.bounds_of(o).to_path(0.1);
+                            bp = a * o.world_path();
                         }
-                        let mut bp = a * bp;
-                        if o.shown().effects.contour.is_some() {
-                            // stretched, the object fills what its contour leaves of the frame
-                            let mut t = o.clone();
-                            t.apply_transform(a);
-                            let p = t.world_path();
-                            bp = if p.elements().is_empty() { bp } else { p };
+                        if bp.elements().is_empty() {
+                            bp = a * d.doc.bounds_of(o).to_path(0.1);
                         }
                         stroke_bez(painter, d, &bp, Stroke::new(1.0, PREVIEW));
                     }

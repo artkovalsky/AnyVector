@@ -2803,6 +2803,9 @@ Windows Directory:	Répertoire Windows :
 TEMP directory:	Répertoire TEMP :
 Application directory:	Répertoire de l'application :
 Graphics adapter:	Carte graphique :
+Graphics card:	Choix de la carte graphique :
+Integrated	Intégrée
+Dedicated	Dédiée
 Unknown	Inconnu
 Number of displays:	Nombre d'écrans :
 Display {}:	Écran {} :

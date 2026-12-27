@@ -4,11 +4,13 @@ pub mod bitfx;
 pub mod bitfx_art;
 pub mod fx;
 pub mod known;
+pub mod parts;
 
 use kurbo::{Affine, BezPath, PathEl, PathSeg, Point, Rect, Shape, Vec2};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tiny_skia as sk;
 use vector_core::color::Color;
 use vector_core::contour;
@@ -136,8 +138,21 @@ pub fn page_backdrop(pg: &vector_core::document::Page, view: Affine, target: &mu
     let bg = pg.background.unwrap_or(Color::WHITE);
     if opts.page_border {
         let shadow = dev + Vec2::new(3.0, 3.0);
-        if let Some(r) = sk::Rect::from_ltrb(shadow.x0 as f32, shadow.y0 as f32, shadow.x1 as f32, shadow.y1 as f32) {
-            target.fill_rect(r, &paint_solid(Color::rgba(0, 0, 0, 110), true), sk::Transform::identity(), None);
+        // not under the page, which covers it: that was most of the time an empty page took (#200)
+        let hidden = Rect::new(shadow.x0.max(dev.x0).ceil() + 1.0, shadow.y0.max(dev.y0).ceil() + 1.0, dev.x1.floor() - 1.0, dev.y1.floor() - 1.0);
+        let mut seen = vec![shadow];
+        if bg.a == 255 && hidden.x0 < hidden.x1 && hidden.y0 < hidden.y1 {
+            seen = vec![
+                Rect::new(shadow.x0, shadow.y0, shadow.x1, hidden.y0),
+                Rect::new(shadow.x0, hidden.y0, hidden.x0, hidden.y1),
+                Rect::new(hidden.x1, hidden.y0, shadow.x1, hidden.y1),
+                Rect::new(shadow.x0, hidden.y1, shadow.x1, shadow.y1),
+            ];
+        }
+        for r in seen {
+            if let Some(r) = sk::Rect::from_ltrb(r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32) {
+                target.fill_rect(r, &paint_solid(Color::rgba(0, 0, 0, 110), true), sk::Transform::identity(), None);
+            }
         }
     }
     if let Some(path) = to_sk_path(&pr.to_path(0.1)) {
@@ -174,12 +189,59 @@ pub struct Renderer {
     pub stop: Option<Arc<AtomicBool>>,
 }
 
+/// The pixels of an image of a document as they are drawn.
+#[derive(Clone)]
+enum Bitmap {
+    Made(Arc<sk::Pixmap>),
+    /// Without transparency nor adjustments they are those of the document itself: no copy is made
+    /// (a photo of 24 megapixels takes 92 MB).
+    Same(Arc<Vec<u8>>, u32, u32),
+}
+
+impl Bitmap {
+    fn pixels(&self) -> sk::PixmapRef<'_> {
+        match self {
+            Bitmap::Made(pm) => (**pm).as_ref(),
+            // (checked in `image_bitmap`)
+            Bitmap::Same(rgba, w, h) => sk::PixmapRef::from_bytes(rgba, *w, *h).expect("a whole bitmap"),
+        }
+    }
+}
+
+/// Bitmaps by image, its pixels and its adjustments. Those that weren't drawn for a while go when
+/// a new one comes: an image that is edited or adjusted leaves one behind with every step.
+struct Bitmaps<T>(HashMap<(u64, usize, u64), (Instant, T)>);
+
+const BITMAP_REST: Duration = Duration::from_secs(60);
+
+impl<T> Default for Bitmaps<T> {
+    fn default() -> Self {
+        Bitmaps(HashMap::new())
+    }
+}
+
+impl<T: Clone> Bitmaps<T> {
+    fn get(&mut self, key: &(u64, usize, u64)) -> Option<T> {
+        let (used, b) = self.0.get_mut(key)?;
+        *used = Instant::now();
+        Some(b.clone())
+    }
+
+    fn put(&mut self, key: (u64, usize, u64), b: T) {
+        let now = Instant::now();
+        self.0.retain(|_, (used, _)| now.duration_since(*used) < BITMAP_REST);
+        self.0.insert(key, (now, b));
+    }
+}
+
 /// What a renderer keeps from one picture to the next.
 #[derive(Default)]
 struct Kept {
-    images: HashMap<(u64, usize, u64), Arc<sk::Pixmap>>,
+    images: Bitmaps<Bitmap>,
     /// The light gray copies of the images that Wireframe view shows (same keys as `images`).
-    ghosts: HashMap<(u64, usize, u64), Arc<sk::Pixmap>>,
+    ghosts: Bitmaps<Arc<sk::Pixmap>>,
+    /// Images that are the tile of a pattern fill, which needs a copy of its own.
+    tiles: Bitmaps<Arc<sk::Pixmap>>,
     patterns: HashMap<String, Arc<sk::Pixmap>>,
 }
 
@@ -249,10 +311,9 @@ impl Renderer {
     fn ghost_pixmap(&mut self, doc: &Document, id: u64, adjust: &ImageAdjust) -> Option<Arc<sk::Pixmap>> {
         let key = Self::image_key(doc, id, adjust)?;
         if let Some(p) = self.kept().ghosts.get(&key) {
-            return Some(p.clone());
+            return Some(p);
         }
-        let src = self.image_pixmap(doc, id, adjust)?;
-        let mut pm = (*src).clone();
+        let mut pm = self.image_bitmap(doc, id, adjust)?.pixels().to_owned();
         for px in pm.data_mut().chunks_exact_mut(4) {
             let a = px[3] as f32;
             if a == 0.0 {
@@ -267,15 +328,35 @@ impl Renderer {
             px[2] = v;
         }
         let arc = Arc::new(pm);
-        self.kept().ghosts.insert(key, arc.clone());
+        self.kept().ghosts.put(key, arc.clone());
         Some(arc)
     }
 
-    fn image_pixmap(&mut self, doc: &Document, id: u64, adjust: &ImageAdjust) -> Option<Arc<sk::Pixmap>> {
+    fn image_tile(&mut self, doc: &Document, id: u64) -> Option<Arc<sk::Pixmap>> {
+        let plain = ImageAdjust::default();
+        let key = Self::image_key(doc, id, &plain)?;
+        if let Some(p) = self.kept().tiles.get(&key) {
+            return Some(p);
+        }
+        let tile = match self.image_bitmap(doc, id, &plain)? {
+            Bitmap::Made(pm) => pm,
+            same => Arc::new(same.pixels().to_owned()),
+        };
+        self.kept().tiles.put(key, tile.clone());
+        Some(tile)
+    }
+
+    fn image_bitmap(&mut self, doc: &Document, id: u64, adjust: &ImageAdjust) -> Option<Bitmap> {
         let key = Self::image_key(doc, id, adjust)?;
         let data: &ImageData = doc.images.get(&id)?;
         if let Some(p) = self.kept().images.get(&key) {
-            return Some(p.clone());
+            return Some(p);
+        }
+        let plain = adjust.brightness == 0.0 && adjust.contrast == 0.0 && adjust.saturation == 0.0 && !adjust.grayscale && !adjust.invert;
+        if plain && sk::PixmapRef::from_bytes(&data.rgba, data.width, data.height).is_some() && data.rgba.chunks_exact(4).all(|p| p[3] == 255) {
+            let same = Bitmap::Same(data.rgba.clone(), data.width, data.height);
+            self.kept().images.put(key, same.clone());
+            return Some(same);
         }
         let mut pm = sk::Pixmap::new(data.width.max(1), data.height.max(1))?;
         {
@@ -299,9 +380,9 @@ impl Renderer {
         if adjust.invert {
             fx::invert(&mut pm);
         }
-        let arc = Arc::new(pm);
-        self.kept().images.insert(key, arc.clone());
-        Some(arc)
+        let made = Bitmap::Made(Arc::new(pm));
+        self.kept().images.put(key, made.clone());
+        Some(made)
     }
 
     fn render_object(&mut self, ctx: &Ctx, o: &Object, target: &mut sk::Pixmap) {
@@ -498,7 +579,19 @@ impl Renderer {
                 self.render_object(ctx, &under, target);
                 // contents clipped
                 let fp = frame.world_path();
-                if let Some(path) = to_sk_path(&fp) {
+                let alone = !contents.is_empty() && contents.iter().all(|c| parts::is_plain(ctx.doc, c, view_scale(view)));
+                if let Some(path) = to_sk_path(&fp).filter(|_| alone) {
+                    // only the pixels in the frame are drawn
+                    if let Some((r, sub)) = pixels_of(&path, 0.0, ctx, target) {
+                        let (Some(mut mask), Some(mut layer)) = (sk::Mask::new(r.width(), r.height()), sk::Pixmap::new(r.width(), r.height())) else { return };
+                        mask.fill_path(&path, if frame.clips_even_odd() { sk::FillRule::EvenOdd } else { sk::FillRule::Winding }, aa, to_sk(sub.view));
+                        for c in contents {
+                            self.render_object(&sub, c, &mut layer);
+                        }
+                        layer.apply_mask(&mask);
+                        target.draw_pixmap(r.x(), r.y(), layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
+                    }
+                } else if let Some(path) = to_sk_path(&fp) {
                     let mut mask = sk::Mask::new(target.width(), target.height()).unwrap();
                     mask.fill_path(&path, if frame.clips_even_odd() { sk::FillRule::EvenOdd } else { sk::FillRule::Winding }, aa, to_sk(view));
                     let mut layer = sk::Pixmap::new(target.width(), target.height()).unwrap();
@@ -617,7 +710,7 @@ impl Renderer {
                 let seen = o.perspective_map();
                 if let (Some(m), Some(pm), Some(sp)) = (&seen, self.ghost_pixmap(ctx.doc, img.image, &img.adjust), to_sk_path(&o.world_path())) {
                     let map = image_to_local(img, pm.width() as f64, pm.height() as f64);
-                    self.fill_projected(ctx, &sp, &pm, &Projective::from(o.transform * map).then(m), target);
+                    self.fill_projected(ctx, &sp, (*pm).as_ref(), &Projective::from(o.transform * map).then(m), target);
                 } else if let Some(pm) = self.ghost_pixmap(ctx.doc, img.image, &img.adjust) {
                     let map = image_to_local(img, pm.width() as f64, pm.height() as f64);
                     let mut paint = sk::Paint::default();
@@ -721,8 +814,12 @@ impl Renderer {
         let Some(dev_path) = sp.clone().transform(view) else { return };
         let b = dev_path.bounds();
         let canvas = Rect::new(0.0, 0.0, target.width() as f64, target.height() as f64);
-        let r = Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64).intersect(canvas);
+        let r = Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64);
         if r.width() < 1.0 || r.height() < 1.0 {
+            return;
+        }
+        let r = r.intersect(canvas);
+        if r.width() <= 0.0 || r.height() <= 0.0 {
             return;
         }
         let (x0, y0) = (r.x0.floor() as i32, r.y0.floor() as i32);
@@ -748,12 +845,13 @@ impl Renderer {
         }
         let mut mask = sk::Mask::new(w, h).unwrap();
         mask.fill_path(sp, rule, ctx.opts.antialias, sk::Transform::from_translate(-x0 as f32, -y0 as f32).pre_concat(view));
-        target.draw_pixmap(x0, y0, layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), Some(&mask_offset(&mask, target, x0, y0)));
+        layer.apply_mask(&mask);
+        target.draw_pixmap(x0, y0, layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
     }
 
     /// A bitmap in perspective: each pixel of the page looks up its place in the bitmap, because
     /// tiny-skia places bitmaps with affine maps only. `place` takes the bitmap's pixels to the page.
-    fn fill_projected(&mut self, ctx: &Ctx, sp: &sk::Path, pm: &sk::Pixmap, place: &Projective, target: &mut sk::Pixmap) {
+    fn fill_projected(&mut self, ctx: &Ctx, sp: &sk::Path, pm: sk::PixmapRef, place: &Projective, target: &mut sk::Pixmap) {
         let Some(back) = place.then(&ctx.view.into()).inverse() else { return };
         let (w, h, pixels) = (pm.width() as i64, pm.height() as i64, pm.pixels());
         let draft = ctx.opts.draft;
@@ -794,7 +892,7 @@ impl Renderer {
     fn pattern_paint(&mut self, ctx: &Ctx, o: &Object, path: &BezPath, pf: &PatternFill) -> (Arc<sk::Pixmap>, Affine) {
         // no smaller than two pixels
         let size = pf.tile.max(2.0 / view_scale(ctx.view));
-        let img_pm = pf.image.and_then(|id| self.image_pixmap(ctx.doc, id, &ImageAdjust::default()));
+        let img_pm = pf.image.and_then(|id| self.image_tile(ctx.doc, id));
         let tile = match img_pm {
             Some(p) => p,
             None => self.pattern_tile(pf, 64),
@@ -999,12 +1097,21 @@ impl Renderer {
             OutlinePosition::Center => target.stroke_path(&sp, &paint, &st, view, mask),
             OutlinePosition::Inside | OutlinePosition::Outside if closed => {
                 st.width *= 2.0;
-                let mut m = sk::Mask::new(target.width(), target.height()).unwrap();
-                m.fill_path(&sp, if o.style.even_odd { sk::FillRule::EvenOdd } else { sk::FillRule::Winding }, aa, view);
-                if ol.position == OutlinePosition::Outside {
-                    m.invert();
+                // (the path is in the space of the nib)
+                let space = Ctx { doc: ctx.doc, view: nib.map_or(ctx.view, |t| ctx.view * t), opts: ctx.opts };
+                let c = space.view.as_coeffs();
+                let widest = c[0].hypot(c[1]).max(c[2].hypot(c[3]));
+                let miter = if ol.join == LineJoin::Miter { ol.miter_limit.max(1.5) } else { 1.5 };
+                if let Some((r, sub)) = pixels_of(&sp, ol.width * miter * widest + 2.0, &space, target) {
+                    let (Some(mut m), Some(mut layer)) = (sk::Mask::new(r.width(), r.height()), sk::Pixmap::new(r.width(), r.height())) else { return };
+                    m.fill_path(&sp, if o.style.even_odd { sk::FillRule::EvenOdd } else { sk::FillRule::Winding }, aa, to_sk(sub.view));
+                    if ol.position == OutlinePosition::Outside {
+                        m.invert();
+                    }
+                    layer.stroke_path(&sp, &paint, &st, to_sk(sub.view), None);
+                    layer.apply_mask(&m);
+                    target.draw_pixmap(r.x(), r.y(), layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
                 }
-                target.stroke_path(&sp, &paint, &st, view, Some(&m));
             }
             _ => target.stroke_path(&sp, &paint, &st, view, mask),
         }
@@ -1033,7 +1140,7 @@ impl Renderer {
     }
 
     fn render_image(&mut self, ctx: &Ctx, o: &Object, img: &ImageObj, target: &mut sk::Pixmap) {
-        let Some(pm) = self.image_pixmap(ctx.doc, img.image, &img.adjust) else {
+        let Some(bitmap) = self.image_bitmap(ctx.doc, img.image, &img.adjust) else {
             // missing image: draw a placeholder box
             let p = o.transform * Rect::new(0.0, 0.0, img.w, img.h).to_path(0.1);
             if let Some(sp) = to_sk_path(&p) {
@@ -1043,11 +1150,12 @@ impl Renderer {
             }
             return;
         };
+        let pm = bitmap.pixels();
         let img_to_local = image_to_local(img, pm.width() as f64, pm.height() as f64);
         if let Some(m) = o.perspective_map() {
             let p = o.world_path();
             if let Some(sp) = to_sk_path(&p) {
-                self.fill_projected(ctx, &sp, &pm, &Projective::from(o.transform * img_to_local).then(&m), target);
+                self.fill_projected(ctx, &sp, pm, &Projective::from(o.transform * img_to_local).then(&m), target);
                 if o.style.outline.is_visible() {
                     self.stroke(ctx, &p, &o.style.outline, o, target, None);
                 }
@@ -1057,7 +1165,7 @@ impl Renderer {
         let full = ctx.view * o.transform * img_to_local;
         let quality = if ctx.opts.draft { sk::FilterQuality::Nearest } else if view_scale(full) > 1.5 { sk::FilterQuality::Bicubic } else { sk::FilterQuality::Bilinear };
         let mut paint = sk::Paint::default();
-        paint.shader = sk::Pattern::new(pm.as_ref().as_ref(), sk::SpreadMode::Pad, quality, 1.0, to_sk(o.transform * img_to_local));
+        paint.shader = sk::Pattern::new(pm, sk::SpreadMode::Pad, quality, 1.0, to_sk(o.transform * img_to_local));
         paint.anti_alias = ctx.opts.antialias;
         let local = Rect::new(0.0, 0.0, img.w, img.h).to_path(0.1);
         let p = o.apply_warps(o.transform * local);
@@ -1130,12 +1238,14 @@ impl Renderer {
                     let lay = text::layout_shared(&tobj);
                     let tp = Affine::translate((tr.x0, tr.y0)) * lay.to_path();
                     let col = t.text_format.color.unwrap_or(Color::BLACK);
-                    let mut mask = sk::Mask::new(target.width(), target.height()).unwrap();
-                    if let Some(rp) = to_sk_path(&rc.to_path(0.1)) {
-                        mask.fill_path(&rp, sk::FillRule::Winding, false, to_sk(view));
-                    }
+                    let Some(rp) = to_sk_path(&rc.to_path(0.1)) else { continue };
+                    let Some((r, sub)) = pixels_of(&rp, 0.0, &Ctx { doc: ctx.doc, view, opts: ctx.opts }, target) else { continue };
+                    let (Some(mut mask), Some(mut layer)) = (sk::Mask::new(r.width(), r.height()), sk::Pixmap::new(r.width(), r.height())) else { continue };
+                    mask.fill_path(&rp, sk::FillRule::Winding, false, to_sk(sub.view));
                     if let Some(sp) = to_sk_path(&tp) {
-                        target.fill_path(&sp, &paint_solid(col, aa), sk::FillRule::Winding, to_sk(view), Some(&mask));
+                        layer.fill_path(&sp, &paint_solid(col, aa), sk::FillRule::Winding, to_sk(sub.view), None);
+                        layer.apply_mask(&mask);
+                        target.draw_pixmap(r.x(), r.y(), layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
                     }
                 }
             }
@@ -1223,10 +1333,15 @@ impl Renderer {
         let Some(sp) = to_sk_path(path) else { return };
         let zoom = view_scale(ctx.view);
         let feather = (s.feather * zoom) as f32;
-        let w = target.width();
-        let h = target.height();
-        let mut layer = sk::Pixmap::new(w, h).unwrap();
+        let Some((seen, _)) = pixels_of(&sp, 0.0, ctx, target) else { return };
+        // the shape and as much around it as the blur looks at, beyond the window too
+        let around = if s.feather * zoom <= parts::WIDE_BLUR { (feather * 2.0).ceil() as i32 + 4 } else { 0 };
+        let (x0, y0) = (seen.x() - around, seen.y() - around);
+        let (w, h) = (seen.width() + 2 * around as u32, seen.height() + 2 * around as u32);
+        let Some(mut layer) = sk::Pixmap::new(w, h) else { return };
         layer.fill(sk::Color::BLACK);
+        let whole = ctx;
+        let ctx = &Ctx { doc: whole.doc, view: Affine::translate((-x0 as f64, -y0 as f64)) * whole.view, opts: whole.opts };
         let lin = linear_part(ctx.view);
         let dv = lin * Point::new(s.offset.x, s.offset.y);
         let mut clear = sk::Paint::default();
@@ -1237,7 +1352,8 @@ impl Renderer {
         fx::tint(&mut layer, [sc.r, sc.g, sc.b], (s.opacity / 100.0) as f32);
         let mut mask = sk::Mask::new(w, h).unwrap();
         mask.fill_path(&sp, if o.style.even_odd { sk::FillRule::EvenOdd } else { sk::FillRule::Winding }, true, to_sk(ctx.view));
-        target.draw_pixmap(0, 0, layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), Some(&mask));
+        layer.apply_mask(&mask);
+        target.draw_pixmap(x0, y0, layer.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
     }
 
     fn render_block_shadow(&mut self, ctx: &Ctx, o: &Object, b: &BlockShadow, target: &mut sk::Pixmap) {
@@ -1411,28 +1527,14 @@ fn draw_masked(layer: &sk::Pixmap, mask: &sk::Mask, path: &sk::Path, view: Affin
     target.draw_pixmap(r.x(), r.y(), part.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
 }
 
-fn mask_offset(mask: &sk::Mask, _target: &sk::Pixmap, _x0: i32, _y0: i32) -> sk::Mask {
-    // draw_pixmap with a mask expects the mask in destination space; build one of target size
-    let tw = _target.width();
-    let th = _target.height();
-    let mut full = sk::Mask::new(tw, th).unwrap();
-    let (mw, mh) = (mask.width() as i32, mask.height() as i32);
-    let src = mask.data();
-    let dst = full.data_mut();
-    for y in 0..mh {
-        let ty = y + _y0;
-        if ty < 0 || ty >= th as i32 {
-            continue;
-        }
-        for x in 0..mw {
-            let tx = x + _x0;
-            if tx < 0 || tx >= tw as i32 {
-                continue;
-            }
-            dst[(ty as u32 * tw + tx as u32) as usize] = src[(y * mw + x) as usize];
-        }
-    }
-    full
+/// The pixels of `target` that `path` covers, `reach` pixels around it included, and the context to
+/// draw them in a picture of their own. `None` when it covers none.
+fn pixels_of<'a>(path: &sk::Path, reach: f64, ctx: &Ctx<'a>, target: &sk::Pixmap) -> Option<(sk::IntRect, Ctx<'a>)> {
+    let b = path.clone().transform(to_sk(ctx.view))?.bounds();
+    let whole = Rect::new(0.0, 0.0, target.width() as f64, target.height() as f64);
+    let r = Rect::new(b.left() as f64, b.top() as f64, b.right() as f64, b.bottom() as f64).inflate(reach, reach).expand().inflate(1.0, 1.0).intersect(whole);
+    let r = sk::IntRect::from_ltrb(r.x0 as i32, r.y0 as i32, r.x1 as i32, r.y1 as i32)?;
+    Some((r, Ctx { doc: ctx.doc, view: Affine::translate((-r.x() as f64, -r.y() as f64)) * ctx.view, opts: ctx.opts }))
 }
 
 fn linear_part(a: Affine) -> Affine {
@@ -2054,4 +2156,37 @@ pub fn pixmap_to_rgba(pm: &sk::Pixmap) -> Vec<u8> {
 /// from the base of the object.
 pub fn perspective_shadow(bb: Rect, s: &DropShadow) -> Affine {
     s.ground(bb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A photo is drawn from the pixels the document has: only transparency and adjustments make a
+    /// copy, and copies no longer used go.
+    #[test]
+    fn a_photo_is_not_kept_twice() {
+        let mut doc = Document::new(100.0, 100.0);
+        let image = |alpha: u8| {
+            let rgba = (0..64u8).flat_map(|i| [i * 3, 200 - i, i, if i == 9 { alpha } else { 255 }]).collect::<Vec<u8>>();
+            ImageData { width: 8, height: 8, rgba: Arc::new(rgba), encoded: Default::default(), format: "png".into(), name: String::new() }
+        };
+        let (photo, cutout) = (doc.add_image(image(255)), doc.add_image(image(40)));
+        let mut r = Renderer::new();
+        let plain = ImageAdjust::default();
+        let same = r.image_bitmap(&doc, photo, &plain).unwrap();
+        assert!(matches!(&same, Bitmap::Same(b, 8, 8) if Arc::ptr_eq(b, &doc.images[&photo].rgba)));
+        assert_eq!(r.image_tile(&doc, photo).unwrap().data(), &doc.images[&photo].rgba[..]);
+        assert!(matches!(r.image_bitmap(&doc, cutout, &plain), Some(Bitmap::Made(_))));
+        let gray = ImageAdjust { grayscale: true, ..plain.clone() };
+        assert!(matches!(r.image_bitmap(&doc, photo, &gray), Some(Bitmap::Made(_))));
+        assert_eq!(r.kept().images.0.len(), 3);
+        // a minute later only the one in use and the new one are kept
+        if let Some(long_ago) = Instant::now().checked_sub(BITMAP_REST * 2) {
+            r.kept().images.0.values_mut().for_each(|(used, _)| *used = long_ago);
+            r.image_bitmap(&doc, photo, &plain);
+            r.image_bitmap(&doc, photo, &ImageAdjust { invert: true, ..plain });
+            assert_eq!(r.kept().images.0.len(), 2);
+        }
+    }
 }

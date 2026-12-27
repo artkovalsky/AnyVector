@@ -2803,6 +2803,9 @@ Windows Directory:	Windows ディレクトリ:
 TEMP directory:	TEMP ディレクトリ:
 Application directory:	アプリケーション ディレクトリ:
 Graphics adapter:	グラフィック アダプタ:
+Graphics card:	グラフィック カード:
+Integrated	内蔵
+Dedicated	専用
 Unknown	不明
 Number of displays:	ディスプレイ数:
 Display {}:	ディスプレイ {}:

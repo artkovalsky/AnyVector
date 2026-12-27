@@ -7,6 +7,7 @@ use crate::units::{Measure, Unit};
 use kurbo::{Affine, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -702,6 +703,47 @@ pub struct Document {
     /// What dimensions have to catch up with (#179).
     #[serde(skip)]
     pub(crate) trail: crate::dimensions::Trail,
+    /// Where the last object looked for was (see [`Document::place`]).
+    #[serde(skip)]
+    last_place: LastPlace,
+}
+
+/// The page, the layer and the index there of the object of a layer that was looked for last. Only a
+/// hint of where to look first: it may be wrong, and it is no part of what a document is.
+#[derive(Default)]
+struct LastPlace([AtomicUsize; 3]);
+
+impl LastPlace {
+    fn get(&self) -> (usize, usize, usize) {
+        let [p, l, i] = &self.0;
+        (p.load(Ordering::Relaxed), l.load(Ordering::Relaxed), i.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, (p, l, i): (usize, usize, usize)) {
+        for (to, v) in self.0.iter().zip([p, l, i]) {
+            to.store(v, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Clone for LastPlace {
+    fn clone(&self) -> LastPlace {
+        let new = LastPlace::default();
+        new.set(self.get());
+        new
+    }
+}
+
+impl PartialEq for LastPlace {
+    fn eq(&self, _: &LastPlace) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for LastPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
 }
 
 impl Default for Document {
@@ -756,11 +798,60 @@ impl Document {
             bitmap_no_inflate: false,
             next_id: 1,
             trail: Default::default(),
+            last_place: Default::default(),
         };
         let pid = d.new_id();
         let lid = d.new_id();
         d.pages.push(Page::new(pid, lid, w, h));
         d
+    }
+
+    /// The document without what `SharedDoc` keeps apart: the objects of its layers, its symbols and
+    /// pattern tiles, and the trail.
+    pub(crate) fn without_objects(&self) -> Document {
+        let page = |p: &Page| Page {
+            id: p.id,
+            name: p.name.clone(),
+            width: p.width,
+            height: p.height,
+            layers: p.layers.iter().map(|l| Layer { id: l.id, name: l.name.clone(), visible: l.visible, printable: l.printable, locked: l.locked, color: l.color, objects: vec![], master: l.master }).collect(),
+            background: p.background,
+            guides: p.guides.clone(),
+        };
+        Document {
+            version: self.version,
+            pages: self.pages.iter().map(page).collect(),
+            settings: self.settings.clone(),
+            info: self.info.clone(),
+            palette: self.palette.clone(),
+            color_styles: self.color_styles.clone(),
+            color_harmonies: self.color_harmonies.clone(),
+            object_styles: self.object_styles.clone(),
+            symbols: vec![],
+            images: self.images.clone(),
+            master_guides: self.master_guides.clone(),
+            comments: self.comments.clone(),
+            views: self.views.clone(),
+            data_fields: self.data_fields.clone(),
+            print_merge: self.print_merge.clone(),
+            arrowheads: self.arrowheads.clone(),
+            patterns: self.patterns.clone(),
+            pattern_tiles: BTreeMap::new(),
+            links: self.links.clone(),
+            image_modes: self.image_modes.clone(),
+            bitmap_no_inflate: self.bitmap_no_inflate,
+            next_id: self.next_id,
+            trail: Default::default(),
+            last_place: Default::default(),
+        }
+    }
+
+    /// Whether the documents are equal but for the ids they gave.
+    pub(crate) fn same_but_ids(&self, other: &Document) -> bool {
+        let mut other = other.clone();
+        other.next_id = self.next_id;
+        other.palette = self.palette.clone();
+        *self == other
     }
 
     /// The id the next new object gets.
@@ -865,44 +956,60 @@ impl Document {
         }
     }
 
-    pub fn find(&self, id: ObjId) -> Option<&Object> {
-        for p in &self.pages {
-            for l in &p.layers {
-                for o in &l.objects {
-                    if let Some(x) = o.find(id) {
-                        return Some(x);
-                    }
+    /// The object of a layer that is `id` or has it inside: (page, layer, index). It looks first where
+    /// the last one was and beside it: what is done to thousands of selected objects looks for one
+    /// after the other, and walking the document for each of them took most of the time (#200).
+    fn place(&self, id: ObjId) -> Option<(usize, usize, usize)> {
+        let (p, l, i) = self.last_place.get();
+        if let Some(layer) = self.pages.get(p).and_then(|pg| pg.layers.get(l)) {
+            let objs = &layer.objects;
+            let len = objs.len();
+            let mut found = None;
+            for j in [i, i.wrapping_add(1), i.wrapping_sub(1)] {
+                if objs.get(j).is_some_and(|o| o.find(id).is_some()) {
+                    found = Some(j);
+                    break;
+                }
+            }
+            if found.is_none() && i.saturating_add(2) < len {
+                found = objs[i + 2..].iter().position(|o| o.find(id).is_some()).map(|k| i + 2 + k);
+            }
+            if found.is_none() {
+                let end = i.saturating_sub(1).min(len);
+                found = objs[..end].iter().rposition(|o| o.find(id).is_some());
+            }
+            if let Some(oi) = found {
+                self.last_place.set((p, l, oi));
+                return Some((p, l, oi));
+            }
+        }
+        for (pi, pg) in self.pages.iter().enumerate() {
+            for (li, layer) in pg.layers.iter().enumerate() {
+                if (pi, li) == (p, l) {
+                    continue;
+                }
+                if let Some(oi) = layer.objects.iter().position(|o| o.find(id).is_some()) {
+                    self.last_place.set((pi, li, oi));
+                    return Some((pi, li, oi));
                 }
             }
         }
         None
     }
 
+    pub fn find(&self, id: ObjId) -> Option<&Object> {
+        let (p, l, i) = self.place(id)?;
+        self.pages[p].layers[l].objects[i].find(id)
+    }
+
     pub fn find_mut(&mut self, id: ObjId) -> Option<&mut Object> {
-        for p in self.pages.iter_mut() {
-            for l in p.layers.iter_mut() {
-                for o in l.objects.iter_mut() {
-                    if let Some(x) = o.find_mut(id) {
-                        return Some(x);
-                    }
-                }
-            }
-        }
-        None
+        let (p, l, i) = self.place(id)?;
+        self.pages[p].layers[l].objects[i].find_mut(id)
     }
 
     /// Location of a top-level object: (page, layer, index).
     pub fn locate(&self, id: ObjId) -> Option<(usize, usize, usize)> {
-        for (pi, p) in self.pages.iter().enumerate() {
-            for (li, l) in p.layers.iter().enumerate() {
-                for (oi, o) in l.objects.iter().enumerate() {
-                    if o.id == id {
-                        return Some((pi, li, oi));
-                    }
-                }
-            }
-        }
-        None
+        self.place(id).filter(|&(p, l, i)| self.pages[p].layers[l].objects[i].id == id)
     }
 
     /// Path of indices to an object possibly nested in groups: top-level location + child chain.
@@ -918,64 +1025,48 @@ impl Document {
             }
             None
         }
-        for p in &self.pages {
-            for l in &p.layers {
-                for o in &l.objects {
-                    if o.id == id {
-                        return None;
-                    }
-                    if let Some(x) = rec(o, id) {
-                        return Some(x);
-                    }
-                }
-            }
-        }
-        None
+        let (p, l, i) = self.place(id)?;
+        rec(&self.pages[p].layers[l].objects[i], id)
+    }
+
+    /// The object of a layer that is `id` or has it inside.
+    pub(crate) fn holder(&self, id: ObjId) -> Option<&Object> {
+        let (p, l, i) = self.place(id)?;
+        Some(&self.pages[p].layers[l].objects[i])
     }
 
     /// Top-level ancestor of an object.
     pub fn top_level_of(&self, id: ObjId) -> Option<ObjId> {
-        let mut cur = id;
-        if self.find(id).is_none() {
-            return None;
-        }
-        while let Some(p) = self.parent_of(cur) {
-            cur = p;
-        }
-        Some(cur)
+        self.holder(id).map(|o| o.id)
     }
 
     /// Remove an object anywhere in the tree; returns it.
     pub fn remove(&mut self, id: ObjId) -> Option<Object> {
-        fn rec(list: &mut Vec<Object>, id: ObjId) -> Option<Object> {
+        fn inside(o: &mut Object, id: ObjId) -> Option<Object> {
+            let list = match &mut o.kind {
+                ObjKind::Group(c) => c,
+                ObjKind::PowerClip { contents, .. } => contents,
+                _ => return None,
+            };
             if let Some(i) = list.iter().position(|o| o.id == id) {
                 return Some(list.remove(i));
             }
-            for o in list.iter_mut() {
-                match &mut o.kind {
-                    ObjKind::Group(c) => {
-                        if let Some(x) = rec(c, id) {
-                            return Some(x);
-                        }
-                    }
-                    ObjKind::PowerClip { contents, .. } => {
-                        if let Some(x) = rec(contents, id) {
-                            return Some(x);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
+            list.iter_mut().find_map(|o| inside(o, id))
         }
-        for p in self.pages.iter_mut() {
-            for l in p.layers.iter_mut() {
-                if let Some(x) = rec(&mut l.objects, id) {
-                    return Some(x);
-                }
-            }
+        let (p, l, i) = self.place(id)?;
+        let list = &mut self.pages[p].layers[l].objects;
+        if list[i].id == id {
+            return Some(list.remove(i));
         }
-        None
+        inside(&mut list[i], id)
+    }
+
+    /// Remove the objects of the layers that `gone` picks, not looking inside groups. All at once:
+    /// thousands of them removed one after the other move the objects behind them each time.
+    pub fn remove_top_level(&mut self, mut gone: impl FnMut(&Object) -> bool) {
+        for l in self.pages.iter_mut().flat_map(|p| &mut p.layers) {
+            l.objects.retain(|o| !gone(o));
+        }
     }
 
     /// [`Self::remove`], and the groups the removal leaves empty with it: deleting the last
@@ -1323,6 +1414,20 @@ impl Document {
                 let bb = path.bounding_box();
                 walls.push((o.id, w.style, path, bb));
             }
+            if walls.is_empty() {
+                for l in pg.layers.iter_mut() {
+                    for o in l.objects.iter_mut() {
+                        o.walk_mut(&mut |x| {
+                            if let ObjKind::Text(t) = &mut x.kind {
+                                if !t.wrap_obstacles.is_empty() {
+                                    t.wrap_obstacles.clear();
+                                }
+                            }
+                        });
+                    }
+                }
+                continue;
+            }
             for l in pg.layers.iter_mut() {
                 for o in l.objects.iter_mut() {
                     o.walk_mut(&mut |x| {
@@ -1356,19 +1461,22 @@ impl Document {
     fn update_text_flow_links(&mut self) {
         use crate::text::{is_para_end, layout, Flow, Span, TextKind};
         let sp = self.settings.baseline_spacing.max(0.1);
-        // links: (id, next, prev) of every text, to drop the ones whose other end is gone
-        let mut links: Vec<(ObjId, Option<ObjId>, Option<ObjId>)> = vec![];
+        // links: id → (next, prev) of linked texts, to drop the ones whose other end is gone
+        let mut links: std::collections::HashMap<ObjId, (Option<ObjId>, Option<ObjId>)> = std::collections::HashMap::new();
         for pg in &self.pages {
             for o in pg.all_objects() {
                 o.walk(&mut |x| {
                     if let ObjKind::Text(t) = &x.kind {
-                        links.push((x.id, t.link_next, t.link_prev));
+                        if t.link_next.is_some() || t.link_prev.is_some() {
+                            links.entry(x.id).or_insert((t.link_next, t.link_prev));
+                        }
                     }
                 });
             }
         }
-        let next_of = |id: ObjId| links.iter().find(|l| l.0 == id).map(|l| l.1);
-        let prev_of = |id: ObjId| links.iter().find(|l| l.0 == id).map(|l| l.2);
+        let has_links = !links.is_empty();
+        let next_of = |id: ObjId| links.get(&id).and_then(|l| l.0);
+        let prev_of = |id: ObjId| links.get(&id).and_then(|l| l.1);
         let mut heads = vec![];
         for pg in self.pages.iter_mut() {
             for l in pg.layers.iter_mut() {
@@ -1377,19 +1485,21 @@ impl Document {
                         let c = x.transform.as_coeffs();
                         let id = x.id;
                         if let ObjKind::Text(t) = &mut x.kind {
-                            if let Some(n) = t.link_next {
-                                if prev_of(n) != Some(Some(id)) {
-                                    t.link_next = None;
+                            if has_links {
+                                if let Some(n) = t.link_next {
+                                    if prev_of(n) != Some(id) {
+                                        t.link_next = None;
+                                    }
                                 }
-                            }
-                            if let Some(p) = t.link_prev {
-                                if next_of(p) != Some(Some(id)) {
-                                    t.link_prev = None;
-                                    t.flow = Flow::default();
+                                if let Some(p) = t.link_prev {
+                                    if next_of(p) != Some(id) {
+                                        t.link_prev = None;
+                                        t.flow = Flow::default();
+                                    }
                                 }
-                            }
-                            if t.link_next.is_some() && t.link_prev.is_none() {
-                                heads.push(id);
+                                if t.link_next.is_some() && t.link_prev.is_none() {
+                                    heads.push(id);
+                                }
                             }
                             let g = if t.align_grid && matches!(t.kind, TextKind::Paragraph { .. }) {
                                 let sy = c[3].abs().max(1e-6);
@@ -1503,7 +1613,8 @@ impl Document {
 
     /// Every object id in the document's pages, nested ones included.
     pub fn all_ids(&self) -> std::collections::HashSet<ObjId> {
-        let mut s = std::collections::HashSet::new();
+        let cap: usize = self.pages.iter().flat_map(|p| &p.layers).map(|l| l.objects.len()).sum();
+        let mut s = std::collections::HashSet::with_capacity(cap);
         for p in &self.pages {
             for l in &p.layers {
                 for o in &l.objects {
@@ -1863,10 +1974,42 @@ impl Document {
                 }
             }
         }
-        for id in ids {
-            if let Some(o) = self.find_mut(*id) {
-                o.apply_transform(a);
-                self.trail.moves.push((*id, a));
+        let mut want: Option<std::collections::HashSet<ObjId>> = (ids.len() > 8).then(|| ids.iter().copied().collect());
+        if let Some(ref mut want) = want.as_mut().filter(|w| w.len() == ids.len()) {
+            fn apply(o: &mut Object, a: Affine, want: &mut std::collections::HashSet<ObjId>, moves: &mut Vec<(ObjId, Affine)>) {
+                if want.is_empty() {
+                    return;
+                }
+                if want.remove(&o.id) {
+                    o.apply_transform(a);
+                    moves.push((o.id, a));
+                    return;
+                }
+                if o.is_container() {
+                    for c in o.children_mut() {
+                        apply(c, a, want, moves);
+                        if want.is_empty() {
+                            return;
+                        }
+                    }
+                }
+            }
+            'walk: for p in &mut self.pages {
+                for l in &mut p.layers {
+                    for o in &mut l.objects {
+                        apply(o, a, want, &mut self.trail.moves);
+                        if want.is_empty() {
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+        } else {
+            for id in ids {
+                if let Some(o) = self.find_mut(*id) {
+                    o.apply_transform(a);
+                    self.trail.moves.push((*id, a));
+                }
             }
         }
         for (blend, before) in on_path {

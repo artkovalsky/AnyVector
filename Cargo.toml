@@ -72,3 +72,4 @@ strip = true
 [patch.crates-io]
 egui = { path = "vendor/egui" }
 kurbo = { path = "vendor/kurbo" }
+tiny-skia = { path = "vendor/tiny-skia" }

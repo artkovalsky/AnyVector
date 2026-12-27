@@ -258,8 +258,9 @@ impl Document {
     pub fn check_dimensions(&mut self) {
         self.trail = Trail::default();
         let mut fixed = HashMap::new();
+        let mut misread = false;
         for page in &self.pages {
-            let (dims, objs) = self.linked_dimensions(page);
+            let (dims, objs) = self.linked_dimensions(page, &mut misread);
             for (id, mut d) in dims {
                 let before = d.links.clone();
                 for (link, p) in d.links.iter_mut().zip(&d.points) {
@@ -278,7 +279,7 @@ impl Document {
                 }
             }
         }
-        self.put_dimensions(fixed);
+        self.put_dimensions(fixed, misread);
     }
 
     /// Objects of another drawing were given fresh ids (`reassign_ids`): attach their dimensions to
@@ -312,10 +313,11 @@ impl Document {
     /// a dimension whose object is gone (or on another page) stays where it is, unattached, and all
     /// lengths read at the drawing's scale (#180).
     pub fn update_dimensions(&mut self) {
-        let copies = Copies::new(&self.trail.copies);
+        let mut copies: Option<Copies<'_>> = None;
         let mut changed = HashMap::new();
+        let mut misread = false;
         for page in &self.pages {
-            let (dims, objs) = self.linked_dimensions(page);
+            let (dims, objs) = self.linked_dimensions(page, &mut misread);
             for (id, mut d) in dims {
                 let before = d.clone();
                 let n = d.kind.measured().min(d.points.len());
@@ -327,9 +329,12 @@ impl Document {
                 for (i, link) in d.links.iter_mut().enumerate() {
                     let Some(l) = link else { continue };
                     let new = l.copied;
-                    if new && !self.attach_copy(id, l, to[i], &copies, &objs) {
-                        *link = None;
-                        continue;
+                    if new {
+                        let c = copies.get_or_insert_with(|| Copies::new(&self.trail.copies));
+                        if !self.attach_copy(id, l, to[i], c, &objs) {
+                            *link = None;
+                            continue;
+                        }
                     }
                     let Some((o, a)) = objs.get(&l.obj) else {
                         *link = None;
@@ -361,15 +366,17 @@ impl Document {
             }
         }
         self.trail = Trail::default();
-        self.put_dimensions(changed);
+        self.put_dimensions(changed, misread);
     }
 
-    /// Does a dimension read its lengths another way than the drawing does now?
-    fn dimensions_misread(&self) -> bool {
+    /// Does a dimension in symbols or pattern tiles read its lengths another way than the drawing does now?
+    fn store_dimensions_misread(&self) -> bool {
+        if self.symbols.is_empty() && self.pattern_tiles.is_empty() {
+            return false;
+        }
         let m = self.settings.measure();
         let mut any = false;
         let mut look = |o: &Object| o.walk(&mut |x| any |= matches!(&x.kind, ObjKind::Dimension(d) if d.measure != m));
-        self.pages.iter().flat_map(|p| p.all_objects()).for_each(&mut look);
         self.symbols.iter().flat_map(|s| s.objects.iter()).for_each(&mut look);
         self.pattern_tiles.values().flat_map(|t| t.objects.iter()).for_each(&mut look);
         any
@@ -377,12 +384,18 @@ impl Document {
 
     /// The dimensions of a page that are attached to something, and its objects they are attached to
     /// or could be (the copies of those), with how each was transformed since the last update.
+    /// Also notes in `misread` whether any dimension on `page` reads its lengths another way than
+    /// the drawing does now.
     #[allow(clippy::type_complexity)]
-    fn linked_dimensions<'a>(&self, page: &'a Page) -> (Vec<(ObjId, DimensionObj)>, HashMap<ObjId, (&'a Object, Option<Affine>)>) {
+    fn linked_dimensions<'a>(&self, page: &'a Page, misread: &mut bool) -> (Vec<(ObjId, DimensionObj)>, HashMap<ObjId, (&'a Object, Option<Affine>)>) {
+        let m = self.settings.measure();
         let mut dims = vec![];
         for o in page.all_objects() {
             o.walk(&mut |x| {
                 if let ObjKind::Dimension(d) = &x.kind {
+                    if d.measure != m {
+                        *misread = true;
+                    }
                     if !d.links.is_empty() {
                         dims.push((x.id, d.clone()));
                     }
@@ -422,8 +435,8 @@ impl Document {
     }
 
     /// Put changed dimensions back, and have all of them read their lengths as the drawing does.
-    fn put_dimensions(&mut self, mut changed: HashMap<ObjId, DimensionObj>) {
-        if changed.is_empty() && !self.dimensions_misread() {
+    fn put_dimensions(&mut self, mut changed: HashMap<ObjId, DimensionObj>, misread: bool) {
+        if changed.is_empty() && !misread && !self.store_dimensions_misread() {
             return;
         }
         let m = self.settings.measure();

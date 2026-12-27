@@ -235,7 +235,7 @@ pub fn coordinates(app: &mut AnyVectorApp, ui: &mut Ui) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         if let Some(d) = app.doc() {
             d.selection.hash(&mut h);
-            d.selection_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 100.0).round() as i64)).hash(&mut h);
+            d.shown_selection_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 100.0).round() as i64)).hash(&mut h);
         }
         c.anchor.hash(&mut h);
         h.finish()

@@ -5,6 +5,7 @@
 //! Options ▸ Global ▸ "Use hardware acceleration" turned off puts the software adapter first, and the variable
 //! `ANYVECTOR_RENDERER=gl` puts OpenGL first.
 
+use crate::settings::GraphicsCard;
 use eframe::egui_wgpu::wgpu::DeviceType;
 use eframe::egui_wgpu::{NativeAdapterSelectorMethod, WgpuSetup};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,23 +43,23 @@ pub fn ways(renderer: Option<&str>, accelerated: bool) -> [Way; 3] {
 
 impl Way {
     /// Sets eframe up to draw the window this way.
-    pub fn set_up(self, options: &mut eframe::NativeOptions) {
+    pub fn set_up(self, card: GraphicsCard, options: &mut eframe::NativeOptions) {
         if self == Way::OpenGl {
             options.renderer = eframe::Renderer::Glow;
         } else if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-            // on Linux the graphics card is wgpu's own choice, which ends with the software adapter
-            if self == Way::Software || !cfg!(target_os = "linux") {
-                setup.native_adapter_selector = Some(self.selector());
+            // on Linux the graphics card is wgpu's own choice, which ends with the software adapter, unless the user chose
+            if self == Way::Software || card != GraphicsCard::Automatic || !cfg!(target_os = "linux") {
+                setup.native_adapter_selector = Some(self.selector(card));
             }
         }
     }
 
     /// Chooses wgpu's adapter for this way, or says that there is none.
-    pub fn selector(self) -> NativeAdapterSelectorMethod {
+    pub fn selector(self, card: GraphicsCard) -> NativeAdapterSelectorMethod {
         Arc::new(move |adapters, surface| {
             let usable: Vec<_> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
             let kinds: Vec<DeviceType> = usable.iter().map(|a| a.get_info().device_type).collect();
-            self.pick(&kinds).map(|i| usable[i].clone()).ok_or_else(|| {
+            self.pick(card, &kinds).map(|i| usable[i].clone()).ok_or_else(|| {
                 let found: Vec<String> = adapters.iter().map(|a| a.get_info().name).collect();
                 format!("no adapter of this kind among [{}]", found.join(", "))
             })
@@ -66,8 +67,9 @@ impl Way {
     }
 
     /// Which of these adapters it is: the first of the best kind, in wgpu's own order.
-    fn pick(self, kinds: &[DeviceType]) -> Option<usize> {
+    fn pick(self, card: GraphicsCard, kinds: &[DeviceType]) -> Option<usize> {
         let rank = |k: DeviceType| match k {
+            DeviceType::IntegratedGpu if card == GraphicsCard::Integrated => 0,
             DeviceType::DiscreteGpu => 1,
             DeviceType::IntegratedGpu => 2,
             DeviceType::Other => 3,
@@ -152,6 +154,16 @@ pub fn restart_with_opengl() -> std::io::Error {
     cmd.args(args).env(ENV, "gl").env(FALLBACK_ENV, "1").exec()
 }
 
+/// Whether the computer has an integrated and a dedicated graphics card to choose from. (With OpenGL the system
+/// chooses, and what there is isn't known.)
+pub fn has_two_cards(cc: &eframe::CreationContext<'_>) -> bool {
+    cc.wgpu_render_state.as_ref().is_some_and(|rs| two_cards(&rs.available_adapters.iter().map(|a| a.get_info().device_type).collect::<Vec<_>>()))
+}
+
+fn two_cards(kinds: &[DeviceType]) -> bool {
+    kinds.contains(&DeviceType::DiscreteGpu) && kinds.contains(&DeviceType::IntegratedGpu)
+}
+
 /// Whether the window can be drawn without the graphics card: on Windows always, on Linux when Mesa's software adapter
 /// is installed (wgpu lists it while it draws the window).
 pub fn has_software(cc: &eframe::CreationContext<'_>) -> bool {
@@ -203,7 +215,7 @@ mod tests {
             assert_eq!(ways(Some(v), false)[0], OpenGl, "{v:?}");
         }
         let mut o = eframe::NativeOptions::default();
-        OpenGl.set_up(&mut o);
+        OpenGl.set_up(GraphicsCard::Automatic, &mut o);
         assert_eq!(o.renderer, eframe::Renderer::Glow);
     }
 
@@ -212,15 +224,38 @@ mod tests {
     #[test]
     fn the_software_adapter_is_not_the_graphics_card() {
         use DeviceType::*;
-        assert_eq!(Way::Card.pick(&[Cpu]), None);
-        assert_eq!(Way::Card.pick(&[]), None);
-        assert_eq!(Way::Card.pick(&[Cpu, IntegratedGpu, DiscreteGpu, DiscreteGpu]), Some(2));
-        assert_eq!(Way::Card.pick(&[VirtualGpu, Cpu, Other]), Some(2));
-        assert_eq!(Way::Software.pick(&[DiscreteGpu, Cpu, Cpu]), Some(1));
-        assert_eq!(Way::Software.pick(&[DiscreteGpu, IntegratedGpu]), None);
+        assert_eq!(Way::Card.pick(GraphicsCard::Automatic, &[Cpu]), None);
+        assert_eq!(Way::Card.pick(GraphicsCard::Automatic, &[]), None);
+        assert_eq!(Way::Card.pick(GraphicsCard::Automatic, &[Cpu, IntegratedGpu, DiscreteGpu, DiscreteGpu]), Some(2));
+        assert_eq!(Way::Card.pick(GraphicsCard::Automatic, &[VirtualGpu, Cpu, Other]), Some(2));
+        assert_eq!(Way::Software.pick(GraphicsCard::Automatic, &[DiscreteGpu, Cpu, Cpu]), Some(1));
+        assert_eq!(Way::Software.pick(GraphicsCard::Automatic, &[DiscreteGpu, IntegratedGpu]), None);
     }
 
     /// What `run_first` tries when the ways end like this, and what comes of it.
+    /// The card the user chose, when the computer has it (#200).
+    #[test]
+    fn the_card_the_user_chose() {
+        use DeviceType::*;
+        let pick = |card, kinds: &[DeviceType]| Way::Card.pick(card, kinds).map(|i| kinds[i]);
+        let both = [Cpu, DiscreteGpu, IntegratedGpu, DiscreteGpu];
+        assert_eq!(pick(GraphicsCard::Integrated, &both), Some(IntegratedGpu));
+        assert_eq!(pick(GraphicsCard::Dedicated, &both), Some(DiscreteGpu));
+        assert_eq!(pick(GraphicsCard::Automatic, &both), Some(DiscreteGpu));
+        assert_eq!(pick(GraphicsCard::Integrated, &[Cpu, DiscreteGpu]), Some(DiscreteGpu), "a computer without one");
+        assert_eq!(pick(GraphicsCard::Dedicated, &[IntegratedGpu]), Some(IntegratedGpu));
+        assert_eq!(pick(GraphicsCard::Integrated, &[Cpu]), None);
+        assert_eq!(Way::Software.pick(GraphicsCard::Integrated, &both), Some(0), "without a card");
+        // on Linux wgpu goes on choosing by itself until the user does
+        let chosen = |card| {
+            let mut o = eframe::NativeOptions::default();
+            Way::Card.set_up(card, &mut o);
+            matches!(&o.wgpu_options.wgpu_setup, WgpuSetup::CreateNew(s) if s.native_adapter_selector.is_some())
+        };
+        assert_eq!([GraphicsCard::Automatic, GraphicsCard::Integrated, GraphicsCard::Dedicated].map(chosen), [!cfg!(target_os = "linux"), true, true]);
+        assert!(two_cards(&both) && !two_cards(&[Cpu, DiscreteGpu, DiscreteGpu]) && !two_cards(&[IntegratedGpu, Cpu]));
+    }
+
     fn try_ways(end: impl Fn(Way, &AtomicBool) -> eframe::Result<()>) -> (Vec<Way>, std::thread::Result<Result<eframe::Result<()>, Vec<String>>>) {
         let tried = RefCell::new(vec![]);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

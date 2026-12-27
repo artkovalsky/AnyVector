@@ -6,7 +6,7 @@ use crate::app::AnyVectorApp;
 use crate::commands::{Cmd, OptionsPage};
 use crate::icons::Tone;
 use crate::locations::{self, Place};
-use crate::settings::{ButtonSize, MenuBarMode, NodeSize, Settings, StartupAction, WheelAction};
+use crate::settings::{ButtonSize, GraphicsCard, MenuBarMode, NodeSize, Settings, StartupAction, WheelAction};
 use crate::theme;
 use crate::tools::ToolId;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui, UiBuilder};
@@ -2003,11 +2003,25 @@ fn global_general(app: &mut AnyVectorApp, ui: &mut Ui) {
     }
     let gpu = format!("{} {}", crate::i18n::t("Graphics adapter:"), app.gpu);
     let has_software_gpu = app.has_software_gpu;
+    let has_two_gpus = app.has_two_gpus;
     let s = &mut app.settings;
     separator(ui);
     // off draws the window without the graphics card (`renderer.rs`), where the system can
     ui.add_enabled(has_software_gpu || !s.hardware_accel, egui::Checkbox::new(&mut s.hardware_accel, "Use hardware acceleration"));
-    ui.indent("hwopts", |ui| note(ui, &gpu));
+    ui.indent("hwopts", |ui| {
+        // a weak dedicated card can be slower than the one of the processor (#200)
+        let choose = s.hardware_accel && (has_two_gpus || s.graphics_card != GraphicsCard::Automatic);
+        ui.add_enabled_ui(choose, |ui| {
+            ui.horizontal(|ui| {
+                label_w(ui, "Graphics card:", 152.0);
+                let mut i = GraphicsCard::ALL.iter().position(|c| *c == s.graphics_card).unwrap_or(0);
+                if combo(ui, "gpu_card", &mut i, &GraphicsCard::NAMES, 200.0) {
+                    s.graphics_card = GraphicsCard::ALL[i.min(2)];
+                }
+            });
+        });
+        note(ui, &gpu);
+    });
     note(ui, "You need to restart the application to apply these changes.");
 }
 

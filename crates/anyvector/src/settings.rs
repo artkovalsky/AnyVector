@@ -63,6 +63,21 @@ pub enum NodeSize {
     Large,
 }
 
+/// Which graphics card draws the window on a computer that has two (`renderer.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GraphicsCard {
+    #[default]
+    Automatic,
+    /// The one of the processor.
+    Integrated,
+    Dedicated,
+}
+
+impl GraphicsCard {
+    pub const ALL: [GraphicsCard; 3] = [GraphicsCard::Automatic, GraphicsCard::Integrated, GraphicsCard::Dedicated];
+    pub const NAMES: [&str; 3] = ["Automatic", "Integrated", "Dedicated"];
+}
+
 /// Current revision of the saved settings (see `Settings::migrate`).
 pub const SETTINGS_REVISION: u32 = 2;
 
@@ -281,6 +296,8 @@ pub struct Settings {
     pub language: String,
     /// The graphics card draws the window. Off: the system's software adapter does (`renderer.rs`), from the next start on.
     pub hardware_accel: bool,
+    /// The graphics card that does, from the next start on.
+    pub graphics_card: GraphicsCard,
     pub print_only_current: bool,
     /// The Print dialog's last settings and printer.
     pub print: crate::printing::PrintSettings,
@@ -693,6 +710,7 @@ impl Default for Settings {
             // empty: Windows' display language (see i18n::Lang::resolve)
             language: String::new(),
             hardware_accel: true,
+            graphics_card: GraphicsCard::Automatic,
             print_only_current: false,
             print: Default::default(),
             printer: None,
