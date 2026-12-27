@@ -158,3 +158,89 @@ fn an_edit_is_drawn_where_it_shows() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Scattered edits drawn as multiple disjoint parts match rendering the whole page.
+#[test]
+fn scattered_edits_in_parts_match_whole() {
+    let mut wrong = vec![];
+    for (what, o) in objects() {
+        let mut second = objects()[0].1.clone();
+        second.id = 1500;
+        second.apply_transform(Affine::translate((180.0, 140.0)));
+        let mut middle = objects()[0].1.clone();
+        middle.id = 1501;
+        middle.apply_transform(Affine::translate((90.0, 60.0)));
+
+        let mut before = page(&o);
+        before.pages[0].layers[0].objects.push(middle);
+        before.pages[0].layers[0].objects.push(second);
+
+        let mut after = before.clone();
+        after.pages[0].layers[0].objects[0].apply_transform(Affine::translate(Vec2::new(19.0, 23.5)));
+        after.pages[0].layers[0].objects[2].apply_transform(Affine::translate(Vec2::new(-14.0, 17.0)));
+
+        for (i, view) in views().into_iter().enumerate() {
+            let ink_of = |d: &Document, idx: usize| parts::ink(d, &d.pages[0].layers[0].objects[idx], view, &opts());
+            let (Some(a0), Some(b0), Some(a2), Some(b2), Some(und)) =
+                (ink_of(&before, 0), ink_of(&after, 0), ink_of(&before, 2), ink_of(&after, 2), parts::undivided(&after, 0, view, &opts()))
+            else {
+                continue;
+            };
+            let rects = parts::to_draw_many(&[a0, b0, a2, b2], &und, SIZE);
+            for (p, r1) in rects.iter().enumerate() {
+                assert!(r1[2] > 0 && r1[3] > 0 && r1[0] + r1[2] <= SIZE.0 && r1[1] + r1[3] <= SIZE.1);
+                for r2 in &rects[p + 1..] {
+                    let overlap = r1[0] < r2[0] + r2[2] && r2[0] < r1[0] + r1[2] && r1[1] < r2[1] + r2[3] && r2[1] < r1[1] + r1[3];
+                    assert!(!overlap, "{what}, view {i}: overlapping parts {r1:?} and {r2:?}");
+                }
+            }
+            let mut got = draw(&before, view, [0, 0, SIZE.0, SIZE.1]);
+            for part in &rects {
+                put(&draw(&after, view, *part), part[0], part[1], &mut got);
+            }
+            let (most, n, rows) = apart(&got, &draw(&after, view, [0, 0, SIZE.0, SIZE.1]));
+            if n > FEW || most > SLIGHT {
+                wrong.push(format!("{what}, view {i}: {n} values differ, the most by {most}, rows {rows:?}, parts {rects:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two far-apart plain objects redraw as two small disjoint regions instead of one big bounding box.
+#[test]
+fn far_apart_edits_redraw_two_small_parts() {
+    let mut doc = Document::new(400.0, 340.0);
+    doc.reserve_ids_below(100);
+    let st = Style { fill: Fill::Solid(Color::rgb(200, 60, 40)), ..Default::default() };
+    let rect = |w, h| ObjKind::Rect(RectShape { w, h, radii: [0.0; 4], corner: CornerType::Round });
+    let a = Object::new(100, rect(24.0, 20.0), Affine::translate((15.0, 15.0)), st.clone());
+    let b = Object::new(101, rect(24.0, 20.0), Affine::translate((350.0, 290.0)), st);
+    doc.pages[0].layers[0].objects = vec![a, b];
+
+    let mut after = doc.clone();
+    after.pages[0].layers[0].objects[0].apply_transform(Affine::translate((5.0, 4.0)));
+    after.pages[0].layers[0].objects[1].apply_transform(Affine::translate((-5.0, -4.0)));
+
+    let view = Affine::IDENTITY;
+    let boxes = [
+        parts::ink(&doc, &doc.pages[0].layers[0].objects[0], view, &opts()).unwrap(),
+        parts::ink(&after, &after.pages[0].layers[0].objects[0], view, &opts()).unwrap(),
+        parts::ink(&doc, &doc.pages[0].layers[0].objects[1], view, &opts()).unwrap(),
+        parts::ink(&after, &after.pages[0].layers[0].objects[1], view, &opts()).unwrap(),
+    ];
+    let und = parts::undivided(&after, 0, view, &opts()).unwrap();
+    let single = parts::to_draw(&boxes, &und, SIZE);
+    let many = parts::to_draw_many(&boxes, &und, SIZE);
+    assert_eq!(many.len(), 2, "expected 2 disjoint parts, got {many:?}");
+    let many_area: u64 = many.iter().map(|p| p[2] as u64 * p[3] as u64).sum();
+    let single_area = single[2] as u64 * single[3] as u64;
+    assert!(many_area * 5 < single_area, "many_area={many_area}, single_area={single_area}");
+
+    let mut got = draw(&doc, view, [0, 0, SIZE.0, SIZE.1]);
+    for part in &many {
+        put(&draw(&after, view, *part), part[0], part[1], &mut got);
+    }
+    let (most, n, _) = apart(&got, &draw(&after, view, [0, 0, SIZE.0, SIZE.1]));
+    assert!(n <= FEW && most <= SLIGHT, "most={most}, n={n}");
+}

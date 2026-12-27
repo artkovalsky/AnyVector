@@ -595,7 +595,7 @@ impl<'a> Cx<'a> {
         self.d.node_sel.clear();
         self.ts.was_selected = false;
         if self.d.selection.contains(&id) {
-            if let Some(bb) = self.d.selection_bounds() {
+            if let Some(bb) = self.d.shown_selection_bounds() {
                 self.ts.drag = Drag::Transform { kind: Xform::Move, start: p, bb, ids: self.d.selection.clone(), center: bb.center() };
                 self.ts.cur = p;
                 self.ts.copy_on_drop = false;
@@ -991,7 +991,7 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        if let Some(bb) = self.d.selection_bounds() {
+        if let Some(bb) = self.d.shown_selection_bounds() {
             let e = self.d.doc_len(6.0);
             let eb = bb.inflate(e, e);
             for i in 0..8 {
@@ -1035,7 +1035,7 @@ impl<'a> Cx<'a> {
         let hit = clip_pick.or_else(|| self.hit(p));
         // Free Transform: the selection turns around the point clicked
         if self.tool == ToolId::FreeTransform && !self.d.selection.is_empty() && hit.map_or(true, |id| self.d.selection.contains(&id)) {
-            if let Some(bb) = self.d.selection_bounds() {
+            if let Some(bb) = self.d.shown_selection_bounds() {
                 let t = &self.s.topts;
                 self.ts.ft_center = Some(p);
                 self.ts.drag = Drag::Transform { kind: Xform::Free(t.ft_mode.min(3)), start: p, bb, ids: self.d.selection.clone(), center: p };
@@ -1066,7 +1066,7 @@ impl<'a> Cx<'a> {
                 self.d.shadow_sel = None;
                 self.ts.was_selected = false;
                 // a drag goes on to move it
-                if let Some(bb) = self.d.selection_bounds() {
+                if let Some(bb) = self.d.shown_selection_bounds() {
                     self.ts.drag = Drag::Transform { kind: Xform::Move, start: p, bb, ids: self.d.selection.clone(), center: bb.center() };
                     self.ts.cur = p;
                     self.ts.copy_on_drop = false;
@@ -1098,7 +1098,7 @@ impl<'a> Cx<'a> {
                 self.d.shadow_sel = part.map(|k| (id, k));
                 self.d.node_sel.clear();
                 if self.d.selection.contains(&id) {
-                    if let Some(bb) = self.d.selection_bounds() {
+                    if let Some(bb) = self.d.shown_selection_bounds() {
                         let kind = if self.tool == ToolId::FreeTransform { Xform::Rotate } else { Xform::Move };
                         self.ts.drag = Drag::Transform { kind, start: p, bb, ids: self.d.selection.clone(), center: bb.center() };
                         self.ts.cur = p;
@@ -2292,14 +2292,19 @@ impl<'a> Cx<'a> {
                         Xform::Free(m) => ["Rotate", "Reflect", "Scale", "Skew"][m.min(3) as usize],
                     };
                     // (an object inside a locked group, PowerClip or blend is locked with it)
+                    let before_rev = self.d.history.revision;
+                    let drag_ids = ids.clone();
                     let locked = self.d.doc.locked_within(&ids);
-                    let ids: Vec<ObjId> = ids.into_iter().filter(|id| !locked.contains(id) && self.d.doc.find(*id).map(|o| !o.locked).unwrap_or(false)).collect();
+                    let ids: Vec<ObjId> = self.d.doc.find_all(&ids).into_iter().filter(|o| !o.locked && !locked.contains(&o.id)).map(|o| o.id).collect();
                     if !ids.is_empty() {
                         self.d.modify(label, |doc, sel| {
                             let targets = if copy { ops::duplicate(doc, &ids, Vec2::ZERO) } else { ids.clone() };
                             doc.transform_objects(&targets, a);
                             *sel = targets;
                         });
+                        // Keep the drag outlines at the new place if the updated picture finishes
+                        // on a worker thread (cleared immediately if drawn synchronously this frame).
+                        self.d.cache.pending_drop = Some(crate::picture::PendingDrop { before_rev, after_rev: self.d.history.revision, ids: drag_ids, bb, affine: a });
                         // a moved rotation center goes along with its objects (or their copies)
                         if let Some((cids, c)) = self.d.rot_center.take() {
                             if cids == ids {
@@ -2931,7 +2936,7 @@ impl<'a> Cx<'a> {
         if !matches!(self.tool, ToolId::Pick | ToolId::FreehandPick) || !self.ts.drag.is_none() || self.ts.pick_target.is_some() || self.d.text_edit.is_some() || self.d.doc.find(t).is_none_or(|o| o.locked) {
             return;
         }
-        let Some(bb) = self.d.selection_bounds() else { return };
+        let Some(bb) = self.d.shown_selection_bounds() else { return };
         let p = self.raw;
         self.ts.drag = Drag::Transform { kind: Xform::Move, start: p, bb, ids: self.d.selection.clone(), center: bb.center() };
         self.ts.cur = p;

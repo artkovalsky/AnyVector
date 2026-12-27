@@ -128,3 +128,203 @@ fn an_object_is_removed_from_where_it_is() {
         }
     }
 }
+
+#[test]
+fn scattered_objects_are_found_quickly() {
+    let mut d = Document::new(200.0, 100.0);
+    d.add_page(1, 200.0, 100.0);
+    let objs: Vec<Object> = (0..10_000).map(|_| rect(&mut d)).collect();
+    let ids: Vec<ObjId> = objs.iter().map(|o| o.id).collect();
+    d.pages[0].layers[0].objects = objs;
+    let p1_obj = rect(&mut d);
+    let p1_id = p1_obj.id;
+    d.pages[1].layers[0].objects.push(p1_obj);
+
+    let scattered: Vec<ObjId> = ids.iter().step_by(10).copied().collect();
+    let t = Instant::now();
+    for id in &scattered {
+        assert_eq!(d.find(*id).map(|o| o.id), Some(*id));
+    }
+    assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+
+    // looking backwards in the same layer and on another page still finds exact locations
+    assert_eq!(d.locate(ids[15]), Some((0, 0, 15)));
+    assert_eq!(d.locate(p1_id), Some((1, 0, 0)));
+    assert_eq!(d.locate(ids[5]), Some((0, 0, 5)));
+    assert_eq!(d.locate(999_999), None);
+}
+
+#[test]
+fn transform_many_scattered_and_nested_objects() {
+    use kurbo::{Point, Vec2};
+    use vector_core::object::{DimensionKind, DimensionObj};
+
+    let mut d = Document::new(200.0, 100.0);
+    d.add_page(1, 200.0, 100.0);
+    let mut top_ids = vec![];
+    for p in 0..2 {
+        for _ in 0..12 {
+            let o = rect(&mut d);
+            top_ids.push(o.id);
+            d.pages[p].layers[0].objects.push(o);
+        }
+    }
+    let child_a = rect(&mut d);
+    let child_b = rect(&mut d);
+    let (ca_id, cb_id) = (child_a.id, child_b.id);
+    let gid = d.new_id();
+    d.pages[0].layers[0].objects.push(Object::new(gid, ObjKind::Group(vec![child_a, child_b]), Affine::IDENTITY, Default::default()));
+
+    let child_c = rect(&mut d);
+    let cc_id = child_c.id;
+    let g2_id = d.new_id();
+    d.pages[1].layers[0].objects.push(Object::new(g2_id, ObjKind::Group(vec![child_c]), Affine::IDENTITY, Default::default()));
+
+    // attach a linked dimension to one of the transformed objects
+    let mut dim = DimensionObj { kind: DimensionKind::Parallel, points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(5.0, -10.0)], ..Default::default() };
+    d.attach_dimension(0, &mut dim);
+    let dim_id = d.new_id();
+    d.pages[0].layers[0].objects.push(Object::new(dim_id, ObjKind::Dimension(dim), Affine::IDENTITY, Default::default()));
+
+    // >8 scattered objects: top-level across pages, a nested child (cc_id), plus a group & its own child (gid + ca_id)
+    let mut sel: Vec<ObjId> = top_ids.iter().step_by(2).copied().collect();
+    sel.push(gid);
+    sel.push(ca_id);
+    sel.push(cc_id);
+    assert!(sel.len() > 8);
+
+    let shift = Vec2::new(25.0, -10.0);
+    d.transform_objects(&sel, Affine::translate(shift));
+    d.update_dimensions();
+
+    for (k, &id) in top_ids.iter().enumerate() {
+        let b = d.find(id).unwrap().bounds();
+        if k % 2 == 0 {
+            assert!((b.x0 - 25.0).abs() < 1e-6 && (b.y0 - -10.0).abs() < 1e-6);
+        } else {
+            assert!(b.x0.abs() < 1e-6 && b.y0.abs() < 1e-6);
+        }
+    }
+    // ca_id was inside gid so it must have moved ONCE, not twice
+    let ca_b = d.find(ca_id).unwrap().bounds();
+    assert!((ca_b.x0 - 25.0).abs() < 1e-6 && (ca_b.y0 - -10.0).abs() < 1e-6);
+    let cb_b = d.find(cb_id).unwrap().bounds();
+    assert!((cb_b.x0 - 25.0).abs() < 1e-6 && (cb_b.y0 - -10.0).abs() < 1e-6);
+    // nested child cc_id moved even though g2_id wasn't selected
+    let cc_b = d.find(cc_id).unwrap().bounds();
+    assert!((cc_b.x0 - 25.0).abs() < 1e-6 && (cc_b.y0 - -10.0).abs() < 1e-6);
+    // dimension followed top_ids[0]
+    let ObjKind::Dimension(dim_after) = &d.find(dim_id).unwrap().kind else { panic!("expected dimension") };
+    assert!((dim_after.points[0].x - 25.0).abs() < 1e-6 && (dim_after.points[0].y - -10.0).abs() < 1e-6);
+}
+
+#[test]
+fn duplicate_many_top_level_and_nested_objects() {
+    use kurbo::Vec2;
+    use vector_core::ops;
+
+    let mut d = Document::new(200.0, 100.0);
+    d.add_page(1, 200.0, 100.0);
+    let mut top_ids = vec![];
+    for p in 0..2 {
+        for _ in 0..10 {
+            let o = rect(&mut d);
+            top_ids.push(o.id);
+            d.pages[p].layers[0].objects.push(o);
+        }
+    }
+    let nested_a = rect(&mut d);
+    let nested_b = rect(&mut d);
+    let (na_id, nb_id) = (nested_a.id, nested_b.id);
+    let gid = d.new_id();
+    d.pages[0].layers[0].objects.push(Object::new(gid, ObjKind::Group(vec![nested_a, nested_b]), Affine::IDENTITY, Default::default()));
+
+    // mixed selection in unsorted order: 10 scattered top-level across both pages + 1 nested + 1 missing
+    let mut sel: Vec<ObjId> = top_ids.iter().rev().step_by(2).copied().collect();
+    sel.push(na_id);
+    sel.push(999_999);
+
+    let offset = Vec2::new(15.0, 20.0);
+    let copies = ops::duplicate(&mut d, &sel, offset);
+    assert_eq!(copies.len(), 11);
+
+    let all = d.all_ids();
+    for id in &copies {
+        assert!(all.contains(id));
+        let b = d.find(*id).unwrap().bounds();
+        assert!((b.x0 - 15.0).abs() < 1e-6 && (b.y0 - 20.0).abs() < 1e-6);
+    }
+    // 5 copies added to page 0, 5 to page 1, and nested_a's copy inserted inside group gid right after nested_a
+    assert_eq!(d.pages[0].layers[0].objects.len(), 16);
+    assert_eq!(d.pages[1].layers[0].objects.len(), 15);
+    let ObjKind::Group(kids) = &d.find(gid).unwrap().kind else { panic!("expected group") };
+    assert_eq!(kids.len(), 3);
+    assert_eq!(kids[0].id, na_id);
+    assert_eq!(kids[1].id, *copies.last().unwrap());
+    assert_eq!(kids[2].id, nb_id);
+}
+
+#[test]
+fn update_dimensions_fast_without_dims_and_updates_symbol_dims() {
+    use kurbo::{Point, Vec2};
+    use vector_core::document::SymbolDef;
+    use vector_core::object::{DimensionKind, DimensionObj};
+    use vector_core::ops;
+
+    let mut d = Document::new(200.0, 100.0);
+    let ids: Vec<ObjId> = (0..1200)
+        .map(|_| {
+            let o = rect(&mut d);
+            let id = o.id;
+            d.pages[0].layers[0].objects.push(o);
+            id
+        })
+        .collect();
+    let copies = ops::duplicate(&mut d, &ids, Vec2::new(5.0, 5.0));
+    assert_eq!(copies.len(), 1200);
+    let t = Instant::now();
+    d.update_dimensions();
+    assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
+
+    // a dimension inside a symbol (with none on pages) still picks up a scale change
+    let dim = DimensionObj { kind: DimensionKind::Parallel, points: vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(5.0, -5.0)], ..Default::default() };
+    let sym_dim_id = d.new_id();
+    let sym_id = d.new_id();
+    d.symbols.push(SymbolDef { id: sym_id, name: "S".into(), objects: vec![Object::new(sym_dim_id, ObjKind::Dimension(dim), Affine::IDENTITY, Default::default())], link: None });
+    d.settings.drawing_scale = 2.0;
+    d.update_dimensions();
+    let ObjKind::Dimension(updated) = &d.symbols[0].objects[0].kind else { panic!("expected dimension") };
+    assert_eq!(updated.measure, d.settings.measure());
+}
+
+#[test]
+fn text_flow_updates_grid_and_clears_wrap_without_walls() {
+    use kurbo::Point;
+    use vector_core::text::TextObj;
+
+    let mut d = Document::new(200.0, 100.0);
+    let mut t = TextObj::paragraph("Hello world", 80.0, 40.0, Default::default());
+    t.align_grid = true;
+    t.wrap_obstacles = vec![(1, vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)])];
+    let tid = d.new_id();
+    d.pages[0].layers[0].objects.push(Object::new(tid, ObjKind::Text(t), Affine::translate((0.0, 10.0)), Default::default()));
+
+    // also test a broken link gets cleaned up
+    let mut broken = TextObj::paragraph("Orphan", 80.0, 40.0, Default::default());
+    broken.link_next = Some(999_999);
+    let bid = d.new_id();
+    d.pages[0].layers[0].objects.push(Object::new(bid, ObjKind::Text(broken), Affine::IDENTITY, Default::default()));
+
+    d.update_text_flow();
+    let ObjKind::Text(t_after) = &d.find(tid).unwrap().kind else { panic!("expected text") };
+    assert!(t_after.wrap_obstacles.is_empty());
+    assert!(t_after.grid.is_some());
+    let ObjKind::Text(b_after) = &d.find(bid).unwrap().kind else { panic!("expected text") };
+    assert_eq!(b_after.link_next, None);
+
+    // second call with no links at all still updates align_grid
+    d.settings.baseline_spacing = 20.0;
+    d.update_text_flow();
+    let ObjKind::Text(t_after2) = &d.find(tid).unwrap().kind else { panic!("expected text") };
+    assert_eq!(t_after2.grid, Some((20.0, 10.0)));
+}

@@ -47,8 +47,24 @@ pub struct RenderCache {
     pub copy: Option<crate::picture::Copy>,
     /// What is known of the objects of the document while only the view changes.
     pub known: Option<std::sync::Arc<vector_render::known::Known>>,
-    /// The state of the document that the picture shows: only what an edit changed is drawn again.
-    pub state: Option<vector_core::shared::SharedDoc>,
+    /// The state of the document (and its revision) that the picture shows: only what an edit
+    /// changed is drawn again.
+    pub state: Option<(u64, vector_core::shared::SharedDoc)>,
+    /// A transform drag that was just dropped while its updated picture is being drawn on a
+    /// worker thread: keeps showing the drag outlines at the new place until the picture arrives.
+    pub pending_drop: Option<crate::picture::PendingDrop>,
+    /// When the window first fell behind an asynchronous edit (for delayed ghosting without
+    /// flickering across consecutive edits). Cleared only once the final picture is shown.
+    pub edit_since: Option<std::time::Instant>,
+    /// Background prefetch of neighboring pages for instant page switching (#200).
+    pub neighbor_job: Option<crate::picture::PageJob>,
+    pub neighbor_ready: Vec<crate::picture::ReadyPage>,
+    /// The page last drawn, to predict the direction of page turns.
+    pub last_page: usize,
+    /// When the user last switched pages, to avoid spawning prefetch work while flipping rapidly.
+    pub last_page_turn: Option<std::time::Instant>,
+    /// A neighbor prefetch was deferred during rapid page flipping and should start once settled.
+    pub prefetch_deferred: bool,
     /// The bounds of a large selection, with a hash of it and of the state of the document (see
     /// `DocView::shown_selection_bounds`).
     pub selected: std::cell::RefCell<Option<(u64, Option<Rect>)>>,

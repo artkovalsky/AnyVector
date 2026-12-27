@@ -850,6 +850,7 @@ impl Document {
     pub(crate) fn same_but_ids(&self, other: &Document) -> bool {
         let mut other = other.clone();
         other.next_id = self.next_id;
+        other.palette = self.palette.clone();
         *self == other
     }
 
@@ -960,17 +961,34 @@ impl Document {
     /// after the other, and walking the document for each of them took most of the time (#200).
     fn place(&self, id: ObjId) -> Option<(usize, usize, usize)> {
         let (p, l, i) = self.last_place.get();
-        if let Some(layer) = self.pages.get(p).and_then(|p| p.layers.get(l)) {
-            for i in [i, i.wrapping_add(1), i.wrapping_sub(1)] {
-                if layer.objects.get(i).is_some_and(|o| o.find(id).is_some()) {
-                    self.last_place.set((p, l, i));
-                    return Some((p, l, i));
+        if let Some(layer) = self.pages.get(p).and_then(|pg| pg.layers.get(l)) {
+            let objs = &layer.objects;
+            let len = objs.len();
+            let mut found = None;
+            for j in [i, i.wrapping_add(1), i.wrapping_sub(1)] {
+                if objs.get(j).is_some_and(|o| o.find(id).is_some()) {
+                    found = Some(j);
+                    break;
                 }
             }
+            if found.is_none() && i.saturating_add(2) < len {
+                found = objs[i + 2..].iter().position(|o| o.find(id).is_some()).map(|k| i + 2 + k);
+            }
+            if found.is_none() {
+                let end = i.saturating_sub(1).min(len);
+                found = objs[..end].iter().rposition(|o| o.find(id).is_some());
+            }
+            if let Some(oi) = found {
+                self.last_place.set((p, l, oi));
+                return Some((p, l, oi));
+            }
         }
-        for (pi, p) in self.pages.iter().enumerate() {
-            for (li, l) in p.layers.iter().enumerate() {
-                if let Some(oi) = l.objects.iter().position(|o| o.find(id).is_some()) {
+        for (pi, pg) in self.pages.iter().enumerate() {
+            for (li, layer) in pg.layers.iter().enumerate() {
+                if (pi, li) == (p, l) {
+                    continue;
+                }
+                if let Some(oi) = layer.objects.iter().position(|o| o.find(id).is_some()) {
                     self.last_place.set((pi, li, oi));
                     return Some((pi, li, oi));
                 }
@@ -1396,6 +1414,20 @@ impl Document {
                 let bb = path.bounding_box();
                 walls.push((o.id, w.style, path, bb));
             }
+            if walls.is_empty() {
+                for l in pg.layers.iter_mut() {
+                    for o in l.objects.iter_mut() {
+                        o.walk_mut(&mut |x| {
+                            if let ObjKind::Text(t) = &mut x.kind {
+                                if !t.wrap_obstacles.is_empty() {
+                                    t.wrap_obstacles.clear();
+                                }
+                            }
+                        });
+                    }
+                }
+                continue;
+            }
             for l in pg.layers.iter_mut() {
                 for o in l.objects.iter_mut() {
                     o.walk_mut(&mut |x| {
@@ -1429,19 +1461,22 @@ impl Document {
     fn update_text_flow_links(&mut self) {
         use crate::text::{is_para_end, layout, Flow, Span, TextKind};
         let sp = self.settings.baseline_spacing.max(0.1);
-        // links: (id, next, prev) of every text, to drop the ones whose other end is gone
-        let mut links: Vec<(ObjId, Option<ObjId>, Option<ObjId>)> = vec![];
+        // links: id → (next, prev) of linked texts, to drop the ones whose other end is gone
+        let mut links: std::collections::HashMap<ObjId, (Option<ObjId>, Option<ObjId>)> = std::collections::HashMap::new();
         for pg in &self.pages {
             for o in pg.all_objects() {
                 o.walk(&mut |x| {
                     if let ObjKind::Text(t) = &x.kind {
-                        links.push((x.id, t.link_next, t.link_prev));
+                        if t.link_next.is_some() || t.link_prev.is_some() {
+                            links.entry(x.id).or_insert((t.link_next, t.link_prev));
+                        }
                     }
                 });
             }
         }
-        let next_of = |id: ObjId| links.iter().find(|l| l.0 == id).map(|l| l.1);
-        let prev_of = |id: ObjId| links.iter().find(|l| l.0 == id).map(|l| l.2);
+        let has_links = !links.is_empty();
+        let next_of = |id: ObjId| links.get(&id).and_then(|l| l.0);
+        let prev_of = |id: ObjId| links.get(&id).and_then(|l| l.1);
         let mut heads = vec![];
         for pg in self.pages.iter_mut() {
             for l in pg.layers.iter_mut() {
@@ -1450,19 +1485,21 @@ impl Document {
                         let c = x.transform.as_coeffs();
                         let id = x.id;
                         if let ObjKind::Text(t) = &mut x.kind {
-                            if let Some(n) = t.link_next {
-                                if prev_of(n) != Some(Some(id)) {
-                                    t.link_next = None;
+                            if has_links {
+                                if let Some(n) = t.link_next {
+                                    if prev_of(n) != Some(id) {
+                                        t.link_next = None;
+                                    }
                                 }
-                            }
-                            if let Some(p) = t.link_prev {
-                                if next_of(p) != Some(Some(id)) {
-                                    t.link_prev = None;
-                                    t.flow = Flow::default();
+                                if let Some(p) = t.link_prev {
+                                    if next_of(p) != Some(id) {
+                                        t.link_prev = None;
+                                        t.flow = Flow::default();
+                                    }
                                 }
-                            }
-                            if t.link_next.is_some() && t.link_prev.is_none() {
-                                heads.push(id);
+                                if t.link_next.is_some() && t.link_prev.is_none() {
+                                    heads.push(id);
+                                }
                             }
                             let g = if t.align_grid && matches!(t.kind, TextKind::Paragraph { .. }) {
                                 let sy = c[3].abs().max(1e-6);
@@ -1576,7 +1613,8 @@ impl Document {
 
     /// Every object id in the document's pages, nested ones included.
     pub fn all_ids(&self) -> std::collections::HashSet<ObjId> {
-        let mut s = std::collections::HashSet::new();
+        let cap: usize = self.pages.iter().flat_map(|p| &p.layers).map(|l| l.objects.len()).sum();
+        let mut s = std::collections::HashSet::with_capacity(cap);
         for p in &self.pages {
             for l in &p.layers {
                 for o in &l.objects {
@@ -1936,10 +1974,42 @@ impl Document {
                 }
             }
         }
-        for id in ids {
-            if let Some(o) = self.find_mut(*id) {
-                o.apply_transform(a);
-                self.trail.moves.push((*id, a));
+        let mut want: Option<std::collections::HashSet<ObjId>> = (ids.len() > 8).then(|| ids.iter().copied().collect());
+        if let Some(ref mut want) = want.as_mut().filter(|w| w.len() == ids.len()) {
+            fn apply(o: &mut Object, a: Affine, want: &mut std::collections::HashSet<ObjId>, moves: &mut Vec<(ObjId, Affine)>) {
+                if want.is_empty() {
+                    return;
+                }
+                if want.remove(&o.id) {
+                    o.apply_transform(a);
+                    moves.push((o.id, a));
+                    return;
+                }
+                if o.is_container() {
+                    for c in o.children_mut() {
+                        apply(c, a, want, moves);
+                        if want.is_empty() {
+                            return;
+                        }
+                    }
+                }
+            }
+            'walk: for p in &mut self.pages {
+                for l in &mut p.layers {
+                    for o in &mut l.objects {
+                        apply(o, a, want, &mut self.trail.moves);
+                        if want.is_empty() {
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+        } else {
+            for id in ids {
+                if let Some(o) = self.find_mut(*id) {
+                    o.apply_transform(a);
+                    self.trail.moves.push((*id, a));
+                }
             }
         }
         for (blend, before) in on_path {

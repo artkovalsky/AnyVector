@@ -2105,19 +2105,21 @@ impl AnyVectorApp {
                         let ids = doc.outermost(&std::mem::take(sel));
                         let locked = doc.locked_within(&ids);
                         // those in no group, blend or PowerClip all at once
-                        let loose: std::collections::HashSet<_> = ids.iter().copied().collect();
-                        doc.remove_top_level(|o| !o.locked && loose.contains(&o.id));
-                        for id in ids {
-                            if locked.contains(&id) || !doc.find(id).is_some_and(|o| !o.locked) {
-                                continue;
-                            }
-                            if let Some((blend, part)) = vector_core::blend_path::part_of(doc, id) {
-                                // a part of a blend among others picked with Ctrl+click (#149): as
-                                // Delete on a part selected on its own
-                                vector_core::blend_path::delete_part(doc, blend, part);
-                            } else {
-                                // an object picked inside a group (#151): a group left empty goes too
-                                doc.remove_pruning(id);
+                        let mut remaining: std::collections::HashSet<_> = ids.iter().copied().collect();
+                        doc.remove_top_level(|o| !o.locked && remaining.remove(&o.id));
+                        if !remaining.is_empty() {
+                            for id in ids {
+                                if !remaining.contains(&id) || locked.contains(&id) || !doc.find(id).is_some_and(|o| !o.locked) {
+                                    continue;
+                                }
+                                if let Some((blend, part)) = vector_core::blend_path::part_of(doc, id) {
+                                    // a part of a blend among others picked with Ctrl+click (#149): as
+                                    // Delete on a part selected on its own
+                                    vector_core::blend_path::delete_part(doc, blend, part);
+                                } else {
+                                    // an object picked inside a group (#151): a group left empty goes too
+                                    doc.remove_pruning(id);
+                                }
                             }
                         }
                     });
@@ -2125,7 +2127,7 @@ impl AnyVectorApp {
             }
             Cmd::Duplicate | Cmd::Clone => {
                 let off = self.doc().map(|d| d.doc.settings.duplicate_offset).unwrap_or(Vec2::new(18.0, 18.0));
-                let before = self.doc().and_then(|d| Some((d.selection.clone(), d.selection_bounds()?)));
+                let before = self.doc().filter(|d| d.rot_center.is_some()).and_then(|d| Some((d.selection.clone(), d.shown_selection_bounds()?)));
                 self.modify_sel("Duplicate", |doc, sel| {
                     let ids = sel.clone();
                     *sel = ops::duplicate(doc, &ids, off);
@@ -2143,7 +2145,7 @@ impl AnyVectorApp {
                     self.ts.copy_on_drop = true;
                     self.flash("A copy will be left at the original position");
                 } else {
-                    let before = self.doc().and_then(|d| Some((d.selection.clone(), d.selection_bounds()?)));
+                    let before = self.doc().filter(|d| d.rot_center.is_some()).and_then(|d| Some((d.selection.clone(), d.shown_selection_bounds()?)));
                     self.modify_sel("Duplicate", |doc, sel| {
                         let ids = sel.clone();
                         *sel = ops::duplicate(doc, &ids, Vec2::ZERO);
@@ -2384,7 +2386,10 @@ impl AnyVectorApp {
                         d.page = p;
                         d.selection.clear();
                         d.node_sel.clear();
-                        d.cache.key = 0;
+                        let nl = d.doc.pages[d.active_loc().0].layers.len();
+                        if d.layer >= nl {
+                            d.layer = nl.saturating_sub(1);
+                        }
                     }
                 }
             }

@@ -471,8 +471,7 @@ fn careful_objects(d: &mut crate::docview::DocView) -> Vec<Object> {
 }
 
 /// How far two pictures are from each other: the largest difference of a value and how many pixels
-/// differ by more than the smoothing of an edge rounds. (Of the 576000 pixels of a picture up to
-/// 300 at the edges of cut curves may.)
+/// differ by more than the smoothing of an edge rounds.
 fn apart(a: &egui::ColorImage, b: &egui::ColorImage) -> (u8, usize) {
     assert_eq!(a.size, b.size);
     let mut far = (0, 0);
@@ -483,11 +482,49 @@ fn apart(a: &egui::ColorImage, b: &egui::ColorImage) -> (u8, usize) {
     far
 }
 
+/// Allowed count of differing anti-aliased edge pixels (`d > 20`), proportional to the total length
+/// of band and crop borders where `tiny-skia` clips cubics (`EdgeClipper` / `CubicEdge`). Zero
+/// cuts require an exact match (0 differing pixels).
+fn cut_pixel_limit(before_cuts: &[u32], part_cuts: &[u32], part: [u32; 4], size: (u32, u32)) -> usize {
+    let [px, py, pw, ph] = part;
+    let (w, h) = size;
+    let mut cut_len = 0usize;
+    if !before_cuts.is_empty() {
+        for &y in &before_cuts[1..before_cuts.len().saturating_sub(1)] {
+            if y >= py && y < py + ph {
+                cut_len += (w - pw) as usize;
+            } else {
+                cut_len += w as usize;
+            }
+        }
+    }
+    if part_cuts.len() > 2 {
+        cut_len += (part_cuts.len() - 2) * pw as usize;
+    }
+    if py > 0 {
+        cut_len += pw as usize;
+    }
+    if py + ph < h {
+        cut_len += pw as usize;
+    }
+    if px > 0 {
+        cut_len += ph as usize;
+    }
+    if px + pw < w {
+        cut_len += ph as usize;
+    }
+    if cut_len == 0 {
+        0
+    } else {
+        (cut_len / 14).max(60)
+    }
+}
+
 /// Many cores at once, and only the part where something changed, give the picture that one core
-/// draws in one go.
+/// draws in one go — across 1, 2, 4 and 8-core band divisions regardless of the host core count.
 #[test]
 fn a_picture_in_parts_is_the_whole_picture() {
-    use crate::picture::{changed_part, image, whole, Params};
+    use crate::picture::{band_cuts, changed_part, image_for_cores, whole, Params};
     use vector_core::shared::SharedDoc;
     let mut d = crate::docview::DocView::new(vector_core::Document::new(600.0, 400.0), "Test".into(), 10);
     let mut objs = heavy_objects(&mut d, 240);
@@ -502,23 +539,34 @@ fn a_picture_in_parts_is_the_whole_picture() {
         Params { page: 0, mode: crate::docview::ViewMode::Enhanced, size, view, scale: zoom, opts, proof: None }
     };
     let views = [params(1.4, 20.3, 30.7, false), params(3.7, -640.2, -410.9, false), params(1.4, 20.3, 30.7, true)];
-    let close = |got: &egui::ColorImage, want: &egui::ColorImage, what: &str| {
-        let (far, n) = apart(got, want);
-        eprintln!("{what}: {n} pixels differ, the most by {far}");
-        assert!(n <= 300 && far <= 80, "{what}: {n} pixels differ, the most by {far}");
-    };
     for (i, p) in views.iter().enumerate() {
-        let want = image(&r, &d.doc, p, whole(p), None).unwrap();
-        let bands = image(&r, &d.doc, p, whole(p), Some(8)).unwrap();
-        close(&bands, &want, &format!("view {i}, all cores"));
-        assert!(image(&r, &d.doc, p, whole(p), Some(3)).unwrap() == bands, "view {i}: fewer threads draw the same");
+        let want = image_for_cores(&r, &d.doc, p, whole(p), None, 1).unwrap();
+        for nc in [1usize, 2, 4, 8] {
+            let threads = (nc > 1).then_some(nc);
+            let bands = image_for_cores(&r, &d.doc, p, whole(p), threads, nc).unwrap();
+            let cuts = if threads.is_some() { band_cuts(&d.doc, p, whole(p), nc) } else { vec![0, size.1] };
+            let limit = cut_pixel_limit(&[], &cuts, whole(p), size);
+            let (far, n) = apart(&bands, &want);
+            eprintln!("view {i}, {nc} cores: {n} pixels differ (limit {limit}), the most by {far}");
+            assert!(n <= limit && far <= 80, "view {i}, {nc} cores: {n} pixels differ (limit {limit}), the most by {far}");
+            if nc > 1 {
+                // Fewer worker threads with the same band division produce the exact same pixels
+                assert!(image_for_cores(&r, &d.doc, p, whole(p), Some(nc.min(3)), nc).unwrap() == bands, "view {i}, {nc} cores: fewer threads draw the same");
+            }
+        }
     }
     // one edit after the other: the picture before it, and over it what the edit changed
     let first = SharedDoc::new(&d.doc, None);
     let mut in_parts = 0;
     for (i, p) in views[..2].iter().enumerate() {
-        let before = image(&r, &d.doc, p, whole(p), Some(8)).unwrap();
-        for (k, _) in d.doc.pages[0].layers[0].objects.iter().map(|o| o.id).enumerate().filter(|(_, id)| *id % 23 == 0 || careful.contains(id)) {
+        let befores: [(usize, Vec<u32>, egui::ColorImage); 4] = [1usize, 2, 4, 8].map(|nc| {
+            let th = (nc > 1).then_some(nc);
+            let cuts = if th.is_some() { band_cuts(&d.doc, p, whole(p), nc) } else { vec![0, size.1] };
+            let img = image_for_cores(&r, &d.doc, p, whole(p), th, nc).unwrap();
+            (nc, cuts, img)
+        });
+        for (k, id) in d.doc.pages[0].layers[0].objects.iter().map(|o| o.id).enumerate().filter(|(_, id)| *id % 23 == 0 || careful.contains(id)) {
+            let is_careful = careful.contains(&id);
             for edit in ["moved", "deleted", "colored"] {
                 let mut doc = d.doc.clone();
                 let o = &mut doc.pages[0].layers[0].objects;
@@ -531,17 +579,26 @@ fn a_picture_in_parts_is_the_whole_picture() {
                 let changes = first.changes(&now, 1000).expect("only objects changed");
                 let Some(part) = changed_part(&changes, &doc, p) else { continue };
                 in_parts += 1;
-                let want = image(&r, &doc, p, whole(p), None).unwrap();
-                let mut got = before.clone();
-                if part[2] > 0 {
-                    let new = image(&r, &doc, p, part, Some(8)).unwrap();
-                    for (row, from) in new.pixels.chunks_exact(new.size[0]).enumerate() {
-                        let at = (part[1] as usize + row) * got.size[0] + part[0] as usize;
-                        got.pixels[at..at + from.len()].copy_from_slice(from);
+                let want = image_for_cores(&r, &doc, p, whole(p), None, 1).unwrap();
+                // Check all 4 core divisions on careful objects (including object 249), and 4 + 8 on the rest
+                for (nc, bcuts, before) in &befores {
+                    if !is_careful && !matches!(*nc, 4 | 8) {
+                        continue;
                     }
+                    let th = (*nc > 1).then_some(*nc);
+                    let pcuts = if th.is_some() && part[2] > 0 { band_cuts(&doc, p, part, *nc) } else { vec![0, part[3]] };
+                    let mut got = before.clone();
+                    if part[2] > 0 {
+                        let new = image_for_cores(&r, &doc, p, part, th, *nc).unwrap();
+                        for (row, from) in new.pixels.chunks_exact(new.size[0]).enumerate() {
+                            let at = (part[1] as usize + row) * got.size[0] + part[0] as usize;
+                            got.pixels[at..at + from.len()].copy_from_slice(from);
+                        }
+                    }
+                    let limit = cut_pixel_limit(bcuts, &pcuts, part, size);
+                    let (far, n) = apart(&got, &want);
+                    assert!(n <= limit && far <= 80, "view {i}, object {k} {edit} ({nc} cores): {n} pixels differ (limit {limit}), the most by {far}, part {part:?}");
                 }
-                let (far, n) = apart(&got, &want);
-                assert!(n <= 300 && far <= 80, "view {i}, object {k} {edit}: {n} pixels differ, the most by {far}, part {part:?}");
             }
         }
     }
@@ -1547,4 +1604,270 @@ fn visual_files_open_on_a_thread() {
     h.state_mut().message = None;
     live(&mut h, 3.0);
     assert_eq!(live(&mut h, 20.0), 0, "frames once the file is open");
+}
+
+// ---- consecutive large edits, delayed dimming, page prefetch & final-image timings ----
+
+/// Consecutive large edits while drawing is slow: the in-flight job is not canceled by newer
+/// edits, the screen advances through an intermediate state (including undo in between), and
+/// finishes at the exact image of the final state. A zoom or page change cancels a pending edit.
+#[test]
+fn consecutive_large_edits_advance_and_reach_final_state() {
+    use std::sync::atomic::Ordering;
+    let mut h = smooth_window(egui::vec2(640.0, 480.0));
+    let ids = small_drawing(&mut h);
+    h.state_mut().doc_mut().unwrap().selection = ids.clone();
+    h.step();
+
+    let nudge_all = |h: &mut Harness<'_, AnyVectorApp>, dx: f64| {
+        let sel = h.state().doc().unwrap().selection.clone();
+        h.state_mut().doc_mut().unwrap().modify("Nudge", |doc, _| doc.transform_objects(&sel, Affine::translate((dx, 0.0))));
+        h.step();
+    };
+
+    // Three consecutive edits arrive while the worker is held: the first job stays running.
+    // (Retry once if a parallel test bumped the global font list version mid-sequence.)
+    let mut first_rev = 0;
+    for attempt in 0..3 {
+        let fv = vector_core::text::fonts_version();
+        slow_picture(h.state_mut().doc_mut().unwrap(), true);
+        nudge_all(&mut h, 15.0);
+        assert!(crate::picture::is_edit_pending(h.state().doc().unwrap()), "edit 1 queued on worker");
+        first_rev = h.state().doc().unwrap().history.revision;
+        nudge_all(&mut h, 15.0);
+        nudge_all(&mut h, 15.0);
+        if vector_core::text::fonts_version() != fv && attempt < 2 {
+            h.state_mut().doc_mut().unwrap().cache.hold.store(false, Ordering::Relaxed);
+            wait_until(&mut h, |a| a.doc().unwrap().cache.job.is_none());
+            continue;
+        }
+        assert!(crate::picture::is_edit_pending(h.state().doc().unwrap()), "first job was not canceled by newer edits");
+        break;
+    }
+    let held_key = h.state().doc().unwrap().cache.key;
+    assert_ne!(held_key, 0);
+
+    // Release the worker until edit 1 finishes and advances the screen to an intermediate state.
+    h.state_mut().doc_mut().unwrap().cache.hold.store(false, Ordering::Relaxed);
+    let t = Instant::now();
+    let mut advanced = false;
+    while t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(2));
+        h.step();
+        let d = h.state().doc().unwrap();
+        if d.cache.key != held_key {
+            advanced = true;
+            break;
+        }
+    }
+    assert!(advanced, "screen advanced to intermediate edit picture");
+    assert!(h.state().doc().unwrap().cache.state.as_ref().is_some_and(|(r, _)| *r >= first_rev));
+
+    // Wait for the sequence to settle, then start another slow edit and Undo while it is still
+    // pending; verify it finishes at the exact image of the undone state.
+    wait_until(&mut h, |a| {
+        let d = a.doc().unwrap();
+        d.cache.job.is_none() && d.cache.edit_since.is_none()
+    });
+    slow_picture(h.state_mut().doc_mut().unwrap(), true);
+    nudge_all(&mut h, 15.0);
+    assert!(crate::picture::is_edit_pending(h.state().doc().unwrap()), "edit before undo queued on worker");
+    h.state_mut().run(Cmd::Undo);
+    h.step();
+    assert!(crate::picture::is_edit_pending(h.state().doc().unwrap()), "latest state queued on worker");
+    h.state_mut().doc_mut().unwrap().cache.hold.store(false, Ordering::Relaxed);
+    wait_until(&mut h, |a| {
+        let d = a.doc().unwrap();
+        d.cache.job.is_none() && d.cache.edit_since.is_none()
+    });
+    live(&mut h, 1.0);
+    let final_shot = shot(&mut h);
+    h.state_mut().doc_mut().unwrap().cache.key = 0;
+    h.step();
+    live(&mut h, 1.0);
+    assert!(final_shot == shot(&mut h), "final image after consecutive edits + undo matches fresh draw");
+
+    // Zoom while an edit is pending cancels the edit job immediately.
+    slow_picture(h.state_mut().doc_mut().unwrap(), true);
+    nudge_all(&mut h, 20.0);
+    assert!(crate::picture::is_edit_pending(h.state().doc().unwrap()));
+    h.state_mut().run(Cmd::ZoomIn);
+    h.step();
+    assert!(!crate::picture::is_edit_pending(h.state().doc().unwrap()), "zoom cancels pending edit");
+    assert!(exact(h.state().doc().unwrap()));
+
+    // Page change cancels a pending edit too.
+    {
+        let d = h.state_mut().doc_mut().unwrap();
+        let (w, hh) = (d.doc.pages[0].width, d.doc.pages[0].height);
+        d.doc.add_page(1, w, hh);
+        slow_picture(d, true);
+    }
+    nudge_all(&mut h, 10.0);
+    assert!(crate::picture::is_edit_pending(h.state().doc().unwrap()));
+    h.state_mut().run(Cmd::NextPage);
+    h.step();
+    assert!(!crate::picture::is_edit_pending(h.state().doc().unwrap()), "page switch cancels pending edit");
+    assert_eq!(h.state().doc().unwrap().page, 1);
+    h.state_mut().doc_mut().unwrap().cache.hold.store(false, Ordering::Relaxed);
+}
+
+/// Delayed dimming on slow edits: short waits (< 100 ms) do not dim (no flicker), long waits
+/// schedule a repaint and dim once, consecutive edits do not alternate normal/dimmed, and idle
+/// windows draw no continuous frames after finishing.
+#[test]
+fn edit_dimming_waits_for_delay_and_stays_steady() {
+    use std::sync::atomic::Ordering;
+    let mut h = smooth_window(egui::vec2(640.0, 480.0));
+    let ids = small_drawing(&mut h);
+    h.state_mut().doc_mut().unwrap().selection = ids.clone();
+    h.step();
+
+    slow_picture(h.state_mut().doc_mut().unwrap(), true);
+    h.state_mut().doc_mut().unwrap().modify("Color", |doc, sel| {
+        for id in sel.iter() {
+            if let Some(o) = doc.find_mut(*id) {
+                o.style.fill = Fill::Solid(Color::rgb(20, 120, 220));
+            }
+        }
+    });
+    h.step();
+    let d = h.state().doc().unwrap();
+    assert!(crate::picture::is_edit_pending(d));
+    assert!(!crate::picture::should_ghost_edit(d), "short wait must not dim immediately");
+    assert!(next_frame(&h) <= crate::picture::EDIT_FADE_DELAY, "repaint scheduled for fade-in");
+
+    // Simulate > 100 ms elapsed: dimming activates and stays steady across a consecutive edit.
+    h.state_mut().doc_mut().unwrap().cache.edit_since = Some(Instant::now() - Duration::from_millis(130));
+    h.step();
+    assert!(crate::picture::should_ghost_edit(h.state().doc().unwrap()), "long wait dims stale picture");
+
+    // A second edit arrives while dimmed: dimming must remain steady (no toggle back to normal).
+    h.state_mut().doc_mut().unwrap().modify("Color 2", |doc, sel| {
+        for id in sel.iter() {
+            if let Some(o) = doc.find_mut(*id) {
+                o.style.fill = Fill::Solid(Color::rgb(220, 120, 20));
+            }
+        }
+    });
+    h.step();
+    assert!(crate::picture::should_ghost_edit(h.state().doc().unwrap()), "stays dimmed across consecutive edits");
+
+    // Let all edits finish: dimming clears and the idle window draws 0 frames.
+    h.state_mut().doc_mut().unwrap().cache.hold.store(false, Ordering::Relaxed);
+    wait_until(&mut h, |a| {
+        let d = a.doc().unwrap();
+        d.cache.job.is_none() && d.cache.edit_since.is_none()
+    });
+    assert!(!crate::picture::should_ghost_edit(h.state().doc().unwrap()));
+    h.state_mut().message = None;
+    live(&mut h, 2.0);
+    assert_eq!(live(&mut h, 10.0), 0, "no continuous frames once idle");
+}
+
+/// Measures final-image time (edit → exact picture on screen) for 300 and 3000 objects, plus
+/// paused page switches and neighbor-prefetch memory/CPU cost. Run in `--release -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_perf_details() {
+    let n = std::env::var("ANYVECTOR_BENCH_OBJECTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000usize);
+    let mut h = smooth_harness();
+    {
+        let d = h.state_mut().doc_mut().unwrap();
+        let objs = heavy_objects(d, n);
+        d.add_objects("Drawing", objs);
+        d.selection.clear();
+    }
+    (0..8).for_each(|_| h.step());
+    let ids: Vec<_> = h.state().doc().unwrap().doc.pages[0].layers[0].objects.iter().map(|o| o.id).collect();
+    let tenth: Vec<_> = ids.iter().copied().step_by(10).collect();
+
+    for (mode_name, interruptible) in [("sync (PR 201 style)", false), ("async (current)", true)] {
+        h.state_mut().settings.interruptible_refresh = interruptible;
+        eprintln!("--- {mode_name} ---");
+        for (name, some) in [("300 of 3000", &tenth), ("all 3000", &ids)] {
+            for (what, act) in [
+                ("recolor", Box::new(|h: &mut Harness<'_, AnyVectorApp>, sel: &[vector_core::ObjId]| {
+                    h.state_mut().doc_mut().unwrap().modify("Fill", |doc, _| {
+                        for id in sel {
+                            if let Some(o) = doc.find_mut(*id) {
+                                o.style.fill = Fill::Solid(Color::rgb(180, 70, 50));
+                            }
+                        }
+                    });
+                }) as Box<dyn Fn(&mut Harness<'_, AnyVectorApp>, &[vector_core::ObjId])>),
+                ("duplicate", Box::new(|h: &mut Harness<'_, AnyVectorApp>, sel: &[vector_core::ObjId]| {
+                    h.state_mut().doc_mut().unwrap().selection = sel.to_vec();
+                    h.state_mut().run(Cmd::Duplicate);
+                })),
+            ] {
+                let t = Instant::now();
+                act(&mut h, some);
+                h.step();
+                let frame_ms = t.elapsed().as_secs_f64() * 1000.0;
+                while h.state().doc().unwrap().cache.job.is_some() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    h.step();
+                }
+                let final_ms = t.elapsed().as_secs_f64() * 1000.0;
+                eprintln!("  {name:<12} {what:<10}: frame {frame_ms:>6.1} ms, final image {final_ms:>6.1} ms");
+                h.state_mut().run(Cmd::Undo);
+                h.step();
+                while h.state().doc().unwrap().cache.job.is_some() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    h.step();
+                }
+            }
+        }
+    }
+
+    // 20 pages: paused page turns (where neighbor prefetch has finished) + memory/CPU cost
+    h.state_mut().settings.interruptible_refresh = true;
+    {
+        let d = h.state_mut().doc_mut().unwrap();
+        d.selection.clear();
+        d.modify("Pages", |doc, _| {
+            let (w, hh) = (doc.pages[0].width, doc.pages[0].height);
+            for _ in 0..19 {
+                let at = doc.pages.len();
+                doc.add_page(at, w, hh);
+            }
+        });
+        for page in 1..20 {
+            d.page = page;
+            let objs = heavy_objects(d, n / 4);
+            d.doc.pages[page].layers[0].objects = objs;
+        }
+        d.after_change();
+        d.page = 0;
+    }
+    (0..4).for_each(|_| h.step());
+    let mut paused = Frames(vec![]);
+    let mut prefetch_costs = vec![];
+    let mut ready_bytes = 0usize;
+    for k in 1..=5 {
+        // Simulate a user pausing briefly on the page so the deferred neighbor prefetch runs and finishes
+        std::thread::sleep(Duration::from_millis(130));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            h.step();
+            let d = h.state().doc().unwrap();
+            if !d.cache.prefetch_deferred && d.cache.neighbor_job.is_none() && !d.cache.neighbor_ready.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let d = h.state().doc().unwrap();
+        ready_bytes = ready_bytes.max(d.cache.neighbor_ready.iter().map(|r| r.image.pixels.len() * 4).sum());
+        for r in &d.cache.neighbor_ready {
+            prefetch_costs.push(r.made.cost.as_secs_f64() * 1000.0);
+        }
+        let t = Instant::now();
+        h.state_mut().doc_mut().unwrap().page = k;
+        h.step();
+        paused.0.push(t.elapsed());
+    }
+    paused.say("20 pages: next page (with pause)");
+    let avg_prefetch = if prefetch_costs.is_empty() { 0.0 } else { prefetch_costs.iter().sum::<f64>() / prefetch_costs.len() as f64 };
+    eprintln!("  neighbor prefetch cache peak: {:.1} MB, avg background draw: {:.1} ms", ready_bytes as f64 / (1024.0 * 1024.0), avg_prefetch);
 }
