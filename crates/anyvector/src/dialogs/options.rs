@@ -6,7 +6,7 @@ use crate::app::AnyVectorApp;
 use crate::commands::{Cmd, OptionsPage};
 use crate::icons::Tone;
 use crate::locations::{self, Place};
-use crate::settings::{ButtonSize, GraphicsCard, MenuBarMode, NodeSize, Settings, StartupAction, WheelAction};
+use crate::settings::{ButtonSize, DrawWith, GraphicsCard, MenuBarMode, NodeSize, Settings, StartupAction, WheelAction};
 use crate::theme;
 use crate::tools::ToolId;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui, UiBuilder};
@@ -2019,8 +2019,22 @@ fn global_general(app: &mut AnyVectorApp, ui: &mut Ui) {
                     s.graphics_card = GraphicsCard::ALL[i.min(2)];
                 }
             });
+        })
+        .response
+        .on_disabled_hover_text("AnyVector can choose only between cards that support DirectX 12 or Vulkan.");
+        ui.add_enabled_ui(s.hardware_accel, |ui| {
+            ui.horizontal(|ui| {
+                label_w(ui, "Drawing method:", 152.0);
+                let mut i = DrawWith::ALL.iter().position(|c| *c == s.draw_with).unwrap_or(0);
+                if combo(ui, "gpu_method", &mut i, &DrawWith::NAMES, 200.0) {
+                    s.draw_with = DrawWith::ALL[i.min(1)];
+                }
+            });
         });
         note(ui, &gpu);
+        if crate::renderer::card_unusable() {
+            note(ui, "The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.");
+        }
     });
     note(ui, "You need to restart the application to apply these changes.");
 }

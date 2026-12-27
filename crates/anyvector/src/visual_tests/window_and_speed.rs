@@ -1376,7 +1376,7 @@ fn visual_hardware_acceleration() {
     for two in [false, true] {
         h.state_mut().has_two_gpus = two;
         h.step();
-        h.get_by_value("Automatic").click();
+        h.get_all_by_value("Automatic").next().unwrap().click();
         settle(&mut h);
         assert_eq!(h.query_by_label("Integrated").is_some(), two);
     }
@@ -1384,6 +1384,13 @@ fn visual_hardware_acceleration() {
     settle(&mut h);
     assert_eq!(h.state().settings.graphics_card, GraphicsCard::Integrated);
     save(&mut h, "200_graphics_card");
+    // what it draws with
+    h.get_by_value("Automatic").click();
+    settle(&mut h);
+    h.get_by_label("OpenGL").click();
+    settle(&mut h);
+    assert_eq!(h.state().settings.draw_with, crate::settings::DrawWith::OpenGl);
+    save(&mut h, "drawing_method");
     // a system without a software adapter leaves nothing to choose
     h.state_mut().has_software_gpu = false;
     h.step();
@@ -1395,7 +1402,7 @@ fn visual_hardware_acceleration() {
     h.get_by_label("Use hardware acceleration").click();
     settle(&mut h);
     assert!(!h.state().settings.hardware_accel);
-    assert_eq!(ways(None, h.state().settings.hardware_accel)[0], Way::Software);
+    assert_eq!(ways(None, h.state().settings.hardware_accel, Default::default())[0], Way::Software);
     // it can always be turned on again
     h.state_mut().has_software_gpu = false;
     h.step();
@@ -1870,4 +1877,128 @@ fn bench_perf_details() {
     paused.say("20 pages: next page (with pause)");
     let avg_prefetch = if prefetch_costs.is_empty() { 0.0 } else { prefetch_costs.iter().sum::<f64>() / prefetch_costs.len() as f64 };
     eprintln!("  neighbor prefetch cache peak: {:.1} MB, avg background draw: {:.1} ms", ready_bytes as f64 / (1024.0 * 1024.0), avg_prefetch);
+}
+
+/// A test renderer with these options (`HarnessBuilder::wgpu_setup` has its own, whatever `with_render_options` says).
+fn drawn_with(setup: eframe::egui_wgpu::WgpuSetup, options: eframe::egui_wgpu::RendererOptions) -> egui_kittest::wgpu::WgpuTestRenderer {
+    egui_kittest::wgpu::WgpuTestRenderer::from_render_state(egui_kittest::wgpu::create_render_state(setup, options))
+}
+
+/// Windows' software adapter draws the window without a sampler (`renderer::quicken_software`): the same picture, also of
+/// scaled, repeated and unfiltered textures.
+#[cfg(windows)]
+#[test]
+fn the_software_adapter_draws_the_same_without_the_sampler() {
+    use eframe::egui_wgpu::{RendererOptions, WgpuSetup};
+    use egui::{TextureOptions, TextureWrapMode};
+    let picture = |without_sampler: bool| {
+        let mut setup = test_wgpu();
+        if let WgpuSetup::CreateNew(s) = &mut setup {
+            s.native_adapter_selector = Some(crate::renderer::Way::Software.selector(Default::default()));
+        }
+        let options = RendererOptions { without_sampler, ..Default::default() };
+        let mut texture = vec![];
+        let mut h = Harness::builder().with_accessibility_check(false).with_size(egui::vec2(420.0, 300.0)).renderer(drawn_with(setup, options)).build_ui(move |ui| {
+            if texture.is_empty() {
+                let pixels = (0..64 * 48).flat_map(|i| [(i * 7 % 256) as u8, (i * 31 % 256) as u8, (i / 13 % 256) as u8]).collect::<Vec<_>>();
+                let image = egui::ColorImage::from_rgb([64, 48], &pixels);
+                let of = |o: TextureOptions, wrap_mode| TextureOptions { wrap_mode, ..o };
+                texture = [
+                    TextureOptions::LINEAR,
+                    TextureOptions::NEAREST,
+                    of(TextureOptions::LINEAR, TextureWrapMode::Repeat),
+                    of(TextureOptions::LINEAR, TextureWrapMode::MirroredRepeat),
+                ]
+                .into_iter()
+                .map(|o| ui.ctx().load_texture("t", image.clone(), o))
+                .collect();
+            }
+            ui.heading("AnyVector 0123");
+            let _ = ui.button("Rectangle");
+            let p = ui.painter();
+            p.circle(egui::pos2(380.0, 30.0), 20.0, egui::Color32::from_rgba_unmultiplied(200, 40, 40, 120), (1.5, egui::Color32::BLACK));
+            for (i, t) in texture.iter().enumerate() {
+                let x = 8.0 + 100.0 * i as f32;
+                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                // in its own size, scaled, and beyond its borders
+                p.image(t.id(), egui::Rect::from_min_size(egui::pos2(x, 70.0), egui::vec2(64.0, 48.0)), uv, egui::Color32::WHITE);
+                p.image(t.id(), egui::Rect::from_min_size(egui::pos2(x, 125.0), egui::vec2(91.3, 71.7)), uv, egui::Color32::WHITE);
+                p.image(t.id(), egui::Rect::from_min_size(egui::pos2(x, 205.0), egui::vec2(90.0, 80.0)), uv.expand(0.8), egui::Color32::LIGHT_YELLOW);
+            }
+        });
+        h.step();
+        h.step();
+        h.render().expect("render")
+    };
+    let (with, without) = (picture(false), picture(true));
+    let far = with.as_raw().iter().zip(without.as_raw()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(with.pixels().collect::<std::collections::HashSet<_>>().len() > 1000, "something is drawn");
+    eprintln!("at most {far} of 255 apart");
+    assert!(far <= 3, "{far} of 255");
+}
+
+/// How often the pixels of the window are painted for one picture: the area of all triangles, in windows.
+fn overdraw(h: &Harness<'_, AnyVectorApp>, size: egui::Vec2) -> f32 {
+    let mut area = 0.0;
+    for p in h.ctx.tessellate(h.output().shapes.clone(), 1.0) {
+        let egui::epaint::Primitive::Mesh(m) = p.primitive else { continue };
+        let clip = p.clip_rect.intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        for t in m.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| clip.clamp(m.vertices[t[i] as usize].pos));
+            area += ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() / 2.0;
+        }
+    }
+    area / size.x / size.y
+}
+
+/// What a picture of the main window costs without the graphics card (WARP, lavapipe), next to the graphics card, drawn
+/// as the released program does. Reading the picture back counts in all.
+#[test]
+#[ignore]
+fn bench_software_adapter() {
+    use crate::renderer::Way;
+    let size = egui::vec2(1920.0, 1051.0);
+    for (way, without_sampler) in [(Way::Card, false), (Way::Software, false), (Way::Software, true)] {
+        let mut setup = test_wgpu();
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(s) = &mut setup {
+            s.native_adapter_selector = Some(way.selector(Default::default()));
+            // (a debug program's shaders aren't optimized)
+            s.instance_descriptor.flags = eframe::egui_wgpu::wgpu::InstanceFlags::empty();
+        }
+        let options = eframe::egui_wgpu::RendererOptions { without_sampler, ..Default::default() };
+        let mut h = Harness::builder().with_accessibility_check(false).with_size(size).renderer(drawn_with(setup, options)).build_eframe(|cc| {
+            let mut app = AnyVectorApp::new(cc);
+            app.splash = None;
+            app.pending.clear();
+            app
+        });
+        settle(&mut h);
+        for state in ["start", "drawing"] {
+            if state == "drawing" {
+                if h.state().doc().is_none() {
+                    h.state_mut().new_default_document();
+                    h.state_mut().dialogs.new_doc = None;
+                    settle(&mut h);
+                }
+                let d = h.state_mut().doc_mut().unwrap();
+                let objs = heavy_objects(d, 300);
+                d.add_objects("Drawing", objs);
+                d.selection.clear();
+                settle(&mut h);
+            }
+            let mut ms: Vec<(f64, f64)> = (0..15)
+                .map(|i| {
+                    h.hover_at(egui::pos2(500.0 + i as f32 * 7.0, 400.0));
+                    let t = Instant::now();
+                    h.step();
+                    let ui = t.elapsed().as_secs_f64() * 1000.0;
+                    let t = Instant::now();
+                    h.render().expect("render");
+                    (ui, t.elapsed().as_secs_f64() * 1000.0)
+                })
+                .collect();
+            ms.sort_by(|a, b| a.1.total_cmp(&b.1));
+            eprintln!("{way:?}, without the sampler {without_sampler}, {state}: ui {:.1} ms, picture {:.1} ms (median), painted {:.1} times", ms[7].0, ms[7].1, overdraw(&h, size));
+        }
+    }
 }

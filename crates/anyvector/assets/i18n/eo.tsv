@@ -2803,6 +2803,11 @@ TEMP directory:	Dosierujo TEMP:
 Application directory:	Aplikaĵa dosierujo:
 Graphics adapter:	Grafika adaptilo:
 Graphics card:	Grafika karto:
+Drawing method:	Desegna metodo:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	La grafika karto ne estis uzebla, do la procesoro desegnas la fenestron. Pli nova pelilo por la grafika karto eble helpos.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector povas elekti nur inter kartoj, kiuj subtenas DirectX 12 aŭ Vulkan.
+Graphics driver:	Grafika pelilo:
+Could not be used:	Ne estis uzebla:
 Integrated	Integrita
 Dedicated	Aparta
 Unknown	Nekonata

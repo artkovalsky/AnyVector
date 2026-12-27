@@ -2804,6 +2804,11 @@ TEMP directory:	TEMP-map:
 Application directory:	Toepassingsmap:
 Graphics adapter:	Grafische adapter:
 Graphics card:	Grafische kaart:
+Drawing method:	Tekenmethode:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	De grafische kaart kon niet worden gebruikt, dus tekent de processor het venster. Een nieuwer stuurprogramma voor de grafische kaart kan helpen.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector kan alleen kiezen tussen kaarten die DirectX 12 of Vulkan ondersteunen.
+Graphics driver:	Grafisch stuurprogramma:
+Could not be used:	Kon niet worden gebruikt:
 Integrated	Geïntegreerd
 Dedicated	Speciaal
 Unknown	Onbekend

@@ -2804,6 +2804,11 @@ TEMP directory:	Adresář TEMP:
 Application directory:	Adresář aplikace:
 Graphics adapter:	Grafický adaptér:
 Graphics card:	Grafická karta:
+Drawing method:	Způsob vykreslování:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	Grafickou kartu nebylo možné použít, okno proto vykresluje procesor. Pomoci může novější ovladač grafické karty.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector může vybírat jen mezi kartami, které podporují DirectX 12 nebo Vulkan.
+Graphics driver:	Grafický ovladač:
+Could not be used:	Nebylo možné použít:
 Integrated	Integrovaná
 Dedicated	Samostatná
 Unknown	Neznámé

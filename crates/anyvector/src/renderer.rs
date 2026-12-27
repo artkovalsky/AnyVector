@@ -3,13 +3,13 @@
 //! which makes do with OpenGL 2, and wgpu without the graphics card, on the software adapter of Windows (WARP) or of
 //! Mesa (lavapipe). AnyVector tries one after the other until its window opens, and says why when none works.
 //! Options ▸ Global ▸ "Use hardware acceleration" turned off puts the software adapter first, and the variable
-//! `ANYVECTOR_RENDERER=gl` puts OpenGL first.
+//! `ANYVECTOR_RENDERER=gl` puts OpenGL first, as Options ▸ Global ▸ "Drawing method" does.
 
-use crate::settings::GraphicsCard;
-use eframe::egui_wgpu::wgpu::DeviceType;
-use eframe::egui_wgpu::{NativeAdapterSelectorMethod, WgpuSetup};
+use crate::settings::{DrawWith, GraphicsCard};
+use eframe::egui_wgpu::wgpu::{Backend, DeviceType};
+use eframe::egui_wgpu::{NativeAdapterSelectorMethod, Renderer, RendererOptions, WgpuSetup};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The variable that puts OpenGL first: `gl` (or `glow`, `opengl`).
 pub const ENV: &str = "ANYVECTOR_RENDERER";
@@ -32,12 +32,16 @@ pub enum Way {
 }
 
 /// The ways to draw the window, in the order to try them. `renderer` is the value of [`ENV`], `accelerated` is
-/// Options ▸ Global ▸ "Use hardware acceleration".
-pub fn ways(renderer: Option<&str>, accelerated: bool) -> [Way; 3] {
+/// Options ▸ Global ▸ "Use hardware acceleration", `with` its "Drawing method".
+pub fn ways(renderer: Option<&str>, accelerated: bool, with: DrawWith) -> [Way; 3] {
     match renderer.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("gl" | "glow" | "opengl") => [Way::OpenGl, Way::Card, Way::Software],
-        _ if accelerated => [Way::Card, Way::OpenGl, Way::Software],
-        _ => [Way::Software, Way::Card, Way::OpenGl],
+        _ => match (accelerated, with) {
+            (true, DrawWith::Automatic) => [Way::Card, Way::OpenGl, Way::Software],
+            (true, DrawWith::OpenGl) => [Way::OpenGl, Way::Card, Way::Software],
+            (false, DrawWith::Automatic) => [Way::Software, Way::Card, Way::OpenGl],
+            (false, DrawWith::OpenGl) => [Way::Software, Way::OpenGl, Way::Card],
+        },
     }
 }
 
@@ -116,6 +120,39 @@ pub fn run_first(ways: &[Way], run: impl Fn(Way, &[String], Arc<AtomicBool>) -> 
         }
     }
     Err(failed)
+}
+
+/// The way that opened the window, and why the ways before it didn't work.
+static OPENED: Mutex<Option<(Way, Vec<String>)>> = Mutex::new(None);
+
+/// Keeps for the Options and Help ▸ System Info which way opened the window. `failed` says why the ways before it didn't.
+pub fn opened(way: Way, failed: &[String]) {
+    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some((way, failed.to_vec()));
+}
+
+/// Why the ways before the one that opened the window didn't work.
+pub fn failed() -> Vec<String> {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, failed)| failed.clone()).unwrap_or_default()
+}
+
+/// Whether the window is drawn without the graphics card because nothing else worked, not because the user wants it.
+pub fn card_unusable() -> bool {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(way, failed)| *way == Way::Software && !failed.is_empty())
+}
+
+/// Windows' software adapter (WARP) takes about 3 times as long to draw the window when the shader has a sampler, as
+/// egui's has: 0.2 to 0.3 seconds for each picture of the main window. So it gets the shader without one (`vendor/egui-wgpu`).
+/// To be called before the first frame, which brings the textures.
+pub fn quicken_software(cc: &eframe::CreationContext<'_>, dithering: bool) {
+    let Some(rs) = &cc.wgpu_render_state else { return };
+    let adapter = rs.adapter.get_info();
+    if needs_no_sampler(adapter.backend, adapter.device_type) {
+        *rs.renderer.write() = Renderer::new(&rs.device, rs.target_format, RendererOptions { dithering, without_sampler: true, ..Default::default() });
+    }
+}
+
+fn needs_no_sampler(backend: Backend, kind: DeviceType) -> bool {
+    backend == Backend::Dx12 && kind == DeviceType::Cpu
 }
 
 /// Says in a message box that the window can't open, and why: otherwise the program would just not appear.
@@ -207,12 +244,14 @@ mod tests {
     fn the_ways_to_draw_the_window() {
         use Way::*;
         for v in [None, Some(""), Some("wgpu"), Some("vulkan"), Some("gles")] {
-            assert_eq!(ways(v, true), [Card, OpenGl, Software], "{v:?}");
-            assert_eq!(ways(v, false), [Software, Card, OpenGl], "{v:?}");
+            assert_eq!(ways(v, true, DrawWith::Automatic), [Card, OpenGl, Software], "{v:?}");
+            assert_eq!(ways(v, false, DrawWith::Automatic), [Software, Card, OpenGl], "{v:?}");
+            assert_eq!(ways(v, true, DrawWith::OpenGl), [OpenGl, Card, Software], "{v:?}");
+            assert_eq!(ways(v, false, DrawWith::OpenGl), [Software, OpenGl, Card], "{v:?}");
         }
         for v in ["gl", "GL", "glow", " opengl ", "OpenGL"] {
-            assert_eq!(ways(Some(v), true)[0], OpenGl, "{v:?}");
-            assert_eq!(ways(Some(v), false)[0], OpenGl, "{v:?}");
+            assert_eq!(ways(Some(v), true, DrawWith::Automatic)[0], OpenGl, "{v:?}");
+            assert_eq!(ways(Some(v), false, DrawWith::Automatic)[0], OpenGl, "{v:?}");
         }
         let mut o = eframe::NativeOptions::default();
         OpenGl.set_up(GraphicsCard::Automatic, &mut o);
@@ -256,10 +295,32 @@ mod tests {
         assert!(two_cards(&both) && !two_cards(&[Cpu, DiscreteGpu, DiscreteGpu]) && !two_cards(&[IntegratedGpu, Cpu]));
     }
 
+    /// Only the software adapter of Windows gets the shader without the sampler.
+    #[test]
+    fn who_draws_without_the_sampler() {
+        assert!(needs_no_sampler(Backend::Dx12, DeviceType::Cpu));
+        assert!(!needs_no_sampler(Backend::Dx12, DeviceType::IntegratedGpu));
+        assert!(!needs_no_sampler(Backend::Vulkan, DeviceType::Cpu), "lavapipe");
+    }
+
+    /// What Options and System Info say about the ways that didn't work.
+    #[test]
+    fn the_reasons_are_kept() {
+        let reasons = ["DirectX 12, Vulkan: none".to_string(), "OpenGL: 1.1".to_string()];
+        opened(Way::Software, &reasons);
+        assert!(card_unusable());
+        assert_eq!(failed(), reasons);
+        opened(Way::OpenGl, &reasons[..1]);
+        assert!(!card_unusable(), "OpenGL is the graphics card");
+        opened(Way::Software, &[]);
+        assert!(!card_unusable(), "the user turned it off");
+        assert!(failed().is_empty());
+    }
+
     fn try_ways(end: impl Fn(Way, &AtomicBool) -> eframe::Result<()>) -> (Vec<Way>, std::thread::Result<Result<eframe::Result<()>, Vec<String>>>) {
         let tried = RefCell::new(vec![]);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_first(&ways(None, true), |way, failed, started| {
+            run_first(&ways(None, true, DrawWith::Automatic), |way, failed, started| {
                 assert_eq!(failed.len(), tried.borrow().len(), "each way knows why the ones before it failed");
                 tried.borrow_mut().push(way);
                 end(way, &started)

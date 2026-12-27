@@ -2804,6 +2804,11 @@ TEMP directory:	TEMP-katalog:
 Application directory:	Programkatalog:
 Graphics adapter:	Grafikkort:
 Graphics card:	Val av grafikkort:
+Drawing method:	Ritmetod:
+The graphics card could not be used, so the processor draws the window. A newer driver for the graphics card may help.	Grafikkortet kunde inte användas, så processorn ritar fönstret. En nyare drivrutin för grafikkortet kan hjälpa.
+AnyVector can choose only between cards that support DirectX 12 or Vulkan.	AnyVector kan bara välja mellan kort som stöder DirectX 12 eller Vulkan.
+Graphics driver:	Grafikdrivrutin:
+Could not be used:	Kunde inte användas:
 Integrated	Integrerat
 Dedicated	Separat
 Unknown	Okänd
