@@ -265,7 +265,7 @@ const-random-macro 0.1.16
 constant_time_eq 0.6.1
     License: CC0-1.0 OR MIT-0 OR Apache-2.0
     https://codeberg.org/cesarb/constant_time_eq
-cookie 0.18.2
+cookie 0.18.4
     License: MIT OR Apache-2.0
     https://github.com/SergioBenitez/cookie-rs
 cookie_store 0.22.1
